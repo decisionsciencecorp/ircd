@@ -36,6 +36,7 @@ where
     let cfg = shared.lock().await.config();
     let policy = cfg.websocket.clone();
     let org = cfg.org.enabled;
+    #[allow(clippy::result_large_err)] // signature is fixed by tungstenite
     let check = move |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
         let h = req.headers();
         let origin = h.get("origin").and_then(|v| v.to_str().ok());
