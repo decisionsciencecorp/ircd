@@ -20,6 +20,7 @@ pub(crate) const BASE_CAPS: &[&str] = &[
     "account-tag",
     "batch",
     "away-notify",
+    "echo-message",
 ];
 
 pub(crate) fn advertised_caps(has_accounts: bool, has_history: bool) -> Vec<String> {

@@ -1,11 +1,146 @@
-//! Message-lane helpers (PRIVMSG/NOTICE/TAGMSG client-tag relay) (C7 / C14).
+//! Message-lane helpers (PRIVMSG/NOTICE/TAGMSG client-tag relay) (C7 / C14)
+//! and the event-log hooks for accepted messages and SASL-account channel
+//! membership (docs/EVENT-LOG.md).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use ircd_core::tags::{client_only_tag_payload, escape_client_tag_block, prepend_tag_block};
+use ircd_core::tags::{
+    client_only_tag_payload, escape_client_tag_block, prepend_tag, prepend_tag_block,
+    unix_ms_to_rfc3339,
+};
 use ircd_core::RawLine;
 
 use super::cap::has_cap;
+use crate::event_log::{client_tags_map, EventLog, EventRecord};
+use crate::state::ClientId;
+
+/// One accepted PRIVMSG / NOTICE / TAGMSG, as seen by the sender's session.
+pub(super) struct Accepted<'a> {
+    pub command: &'static str,
+    pub prefix: &'a str,
+    pub account: Option<&'a str>,
+    /// Recipient connection's SASL account (nick targets only; `None` otherwise).
+    pub target_account: Option<&'a str>,
+    pub target: &'a str,
+    pub text: &'a str,
+    pub msg: &'a RawLine,
+}
+
+/// Event-log hook, called once per accepted message before fanout.
+///
+/// Log off: returns `line` unchanged (wire output as before the log existed).
+/// Log on: reuses `known` (`dsc{id}`, `ts_ms`) when the line already carries the
+/// history msgid/time; otherwise assigns a `dse` id and stamps `msgid` + `time`
+/// onto `line`. Then queues exactly one record. Never blocks.
+pub(super) fn log_accepted(
+    log: Option<&EventLog>,
+    line: String,
+    known: Option<(String, i64)>,
+    ev: &Accepted<'_>,
+) -> String {
+    let Some(log) = log else {
+        return line;
+    };
+    let (msgid, ts_ms, line) = match known {
+        Some((id, ts)) => (id, ts, line),
+        None => {
+            let (id, ts) = log.next_dse();
+            let timed = prepend_tag(&line, "time", &unix_ms_to_rfc3339(ts));
+            let stamped = prepend_tag(&timed, "msgid", &id);
+            (id, ts, stamped)
+        }
+    };
+    let tags = client_tags_map(ev.msg.tags.as_deref());
+    let text = if ev.command == "TAGMSG" { "" } else { ev.text };
+    log.write(&EventRecord {
+        ts_ms,
+        msgid: &msgid,
+        command: ev.command,
+        prefix: ev.prefix,
+        account: ev.account,
+        target_account: ev.target_account,
+        target: ev.target,
+        text,
+        tags: &tags,
+    });
+    line
+}
+
+/// Membership hook (`JOIN` / `PART` / `KICK`) for the history sidecar's
+/// authorization. `member_account` is the account whose membership changed
+/// (the kicked client for `KICK`); `prefix` is the actor as on the wire.
+///
+/// Writes nothing when the log is off or the member has no SASL account.
+/// Never touches wire output. Returns whether a record was queued.
+pub(super) fn log_membership(
+    log: Option<&EventLog>,
+    command: &'static str,
+    prefix: &str,
+    member_account: Option<&str>,
+    channel: &str,
+) -> bool {
+    let (Some(log), Some(account)) = (log, member_account.filter(|a| !a.is_empty())) else {
+        return false;
+    };
+    let (msgid, ts_ms) = log.next_dse();
+    let tags = BTreeMap::new();
+    log.write(&EventRecord {
+        ts_ms,
+        msgid: &msgid,
+        command,
+        prefix,
+        account: Some(account),
+        target_account: None,
+        target: channel,
+        text: "",
+        tags: &tags,
+    });
+    true
+}
+
+/// SASL success while already in channels: one `JOIN` record per channel, in
+/// name order. Call only on the transition from unauthenticated to
+/// authenticated. Returns the number of records queued.
+pub(super) fn log_joins_on_auth(
+    log: Option<&EventLog>,
+    prefix: &str,
+    account: Option<&str>,
+    mut channels: Vec<String>,
+) -> usize {
+    channels.sort();
+    let mut queued = 0;
+    for chan in &channels {
+        if log_membership(log, "JOIN", prefix, account, chan) {
+            queued += 1;
+        }
+    }
+    queued
+}
+
+/// Extra recipient for a channel message: the sender itself when it enabled
+/// `echo-message` (channel fanout always skips the sender).
+pub(super) fn channel_echo_ids(sender: ClientId, echo: bool) -> Vec<ClientId> {
+    if echo {
+        vec![sender]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Recipients of a nick-target message: the target connection (`None` for an
+/// offline org account), plus the sender when it enabled `echo-message`. A
+/// message to oneself is delivered once.
+pub(super) fn dm_recipient_ids(
+    target: Option<ClientId>,
+    sender: ClientId,
+    echo: bool,
+) -> Vec<ClientId> {
+    let mut ids: Vec<ClientId> = target.into_iter().collect();
+    if echo && target != Some(sender) {
+        ids.push(sender);
+    }
+    ids
+}
 
 pub(super) fn relay_client_tags(
     line: String,
@@ -25,6 +160,17 @@ pub(super) fn relay_client_tags(
 mod tests {
     use super::*;
     use ircd_core::RawLine;
+
+    #[test]
+    fn echo_recipients_never_duplicate_sender() {
+        assert_eq!(channel_echo_ids(5, true), vec![5]);
+        assert!(channel_echo_ids(5, false).is_empty());
+        assert_eq!(dm_recipient_ids(Some(9), 5, false), vec![9]);
+        assert_eq!(dm_recipient_ids(Some(9), 5, true), vec![9, 5]);
+        assert_eq!(dm_recipient_ids(Some(5), 5, true), vec![5], "self once");
+        assert_eq!(dm_recipient_ids(None, 5, true), vec![5], "offline target");
+        assert!(dm_recipient_ids(None, 5, false).is_empty());
+    }
 
     #[test]
     fn relay_passthrough_without_message_tags() {
@@ -51,5 +197,166 @@ mod tests {
         let out = relay_client_tags(":a!u@h PRIVMSG #c :hi\r\n".into(), &msg, &caps);
         assert!(out.contains("+foo=bar"), "{out}");
         assert!(out.contains("PRIVMSG"), "{out}");
+    }
+
+    #[test]
+    fn relay_does_not_double_escape_wire_values() {
+        let mut caps = HashSet::new();
+        caps.insert("message-tags".into());
+        let msg = RawLine::parse("@+note=a\\sb\\:c;+bad=x\\ PRIVMSG n :hi").unwrap();
+        let out = relay_client_tags(":a!u@h PRIVMSG n :hi\r\n".into(), &msg, &caps);
+        assert_eq!(out, "@+note=a\\sb\\:c;+bad=x :a!u@h PRIVMSG n :hi\r\n");
+    }
+
+    fn accepted<'a>(command: &'static str, msg: &'a RawLine) -> Accepted<'a> {
+        Accepted {
+            command,
+            prefix: "a!u@dsc.local",
+            account: None,
+            target_account: None,
+            target: "#c",
+            text: "hi",
+            msg,
+        }
+    }
+
+    fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn log_off_leaves_line_untouched() {
+        let msg = RawLine::parse("@+foo=bar PRIVMSG #c :hi").unwrap();
+        let line = ":a!u@dsc.local PRIVMSG #c :hi\r\n".to_string();
+        let out = log_accepted(None, line.clone(), None, &accepted("PRIVMSG", &msg));
+        assert_eq!(out, line);
+    }
+
+    #[test]
+    fn log_on_stamps_dse_and_reuses_history_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d").join("events.ndjson");
+        let log = EventLog::open(&path).unwrap();
+
+        let msg = RawLine::parse("@+draft/reply=dsc1;label=l TAGMSG #c :ignored").unwrap();
+        let out = log_accepted(
+            Some(&log),
+            ":a!u@dsc.local TAGMSG #c :ignored\r\n".into(),
+            None,
+            &accepted("TAGMSG", &msg),
+        );
+        let want = format!("@msgid=dse-{}-1;time=", log.boot_ms());
+        assert!(out.starts_with(&want), "{out}");
+        assert!(
+            out.ends_with(" :a!u@dsc.local TAGMSG #c :ignored\r\n"),
+            "{out}"
+        );
+
+        let msg = RawLine::parse("NOTICE bob :dm").unwrap();
+        let mut ev = accepted("NOTICE", &msg);
+        ev.account = Some("alice");
+        ev.target_account = Some("bob");
+        ev.target = "bob";
+        let dm = ":a!u@dsc.local NOTICE bob :dm\r\n".to_string();
+        log_accepted(Some(&log), dm, None, &ev);
+
+        let msg = RawLine::parse("PRIVMSG #c :hi").unwrap();
+        let hist_line = "@msgid=dsc7;time=2026-12-28T15:04:05.123Z :a!u@h PRIVMSG #c :hi\r\n";
+        let out = log_accepted(
+            Some(&log),
+            hist_line.to_string(),
+            Some(("dsc7".into(), 1_798_470_245_123)),
+            &accepted("PRIVMSG", &msg),
+        );
+        assert_eq!(out, hist_line, "history-tagged line is not re-stamped");
+        drop(log);
+
+        let recs = read_records(&path);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0]["command"], "TAGMSG");
+        assert_eq!(recs[0]["text"], "");
+        assert_eq!(recs[0]["tags"]["+draft/reply"], "dsc1");
+        assert!(recs[0]["tags"].get("label").is_none());
+        assert!(recs[0]["account"].is_null());
+        assert!(recs[0]["target_account"].is_null());
+        assert_eq!(recs[1]["account"], "alice");
+        assert_eq!(recs[1]["target_account"], "bob");
+        assert_eq!(recs[2]["msgid"], "dsc7");
+        assert_eq!(recs[2]["ts"], "2026-12-28T15:04:05.123Z");
+        assert_eq!(recs[2]["text"], "hi");
+    }
+
+    #[test]
+    fn membership_off_or_unauthenticated_writes_nothing() {
+        assert!(!log_membership(None, "JOIN", "a!u@h", Some("alice"), "#c"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d").join("events.ndjson");
+        let log = EventLog::open(&path).unwrap();
+        assert!(!log_membership(Some(&log), "JOIN", "a!u@h", None, "#c"));
+        assert!(!log_membership(Some(&log), "PART", "a!u@h", Some(""), "#c"));
+        let chans = vec!["#a".to_string()];
+        assert_eq!(log_joins_on_auth(Some(&log), "a!u@h", None, chans), 0);
+        assert_eq!(
+            log_joins_on_auth(None, "a!u@h", Some("alice"), vec!["#a".into()]),
+            0
+        );
+        drop(log);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn membership_records_shape_and_auth_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d").join("events.ndjson");
+        let log = EventLog::open(&path).unwrap();
+        assert!(log_membership(
+            Some(&log),
+            "JOIN",
+            "a!u@h",
+            Some("alice"),
+            "#c"
+        ));
+        assert!(log_membership(
+            Some(&log),
+            "KICK",
+            "op!o@h",
+            Some("alice"),
+            "#c"
+        ));
+        let chans = vec!["#zeta".to_string(), "#alpha".to_string()];
+        assert_eq!(
+            log_joins_on_auth(Some(&log), "a!u@h", Some("alice"), chans),
+            2
+        );
+        assert_eq!(
+            log_joins_on_auth(Some(&log), "a!u@h", Some("alice"), Vec::new()),
+            0
+        );
+        drop(log);
+
+        let recs = read_records(&path);
+        assert_eq!(recs.len(), 4);
+        let want = [
+            ("JOIN", "a!u@h", "#c"),
+            ("KICK", "op!o@h", "#c"),
+            ("JOIN", "a!u@h", "#alpha"),
+            ("JOIN", "a!u@h", "#zeta"),
+        ];
+        for (rec, (cmd, prefix, target)) in recs.iter().zip(want) {
+            assert_eq!(rec["v"], 1);
+            assert_eq!(rec["command"], cmd, "{rec}");
+            assert_eq!(rec["prefix"], prefix, "{rec}");
+            assert_eq!(rec["account"], "alice", "member's account: {rec}");
+            assert!(rec["target_account"].is_null(), "{rec}");
+            assert_eq!(rec["target"], target, "{rec}");
+            assert_eq!(rec["text"], "");
+            assert!(rec["tags"].as_object().unwrap().is_empty());
+            assert!(rec["msgid"].as_str().unwrap().starts_with("dse-"), "{rec}");
+            assert_eq!(rec.as_object().unwrap().len(), 10);
+        }
     }
 }

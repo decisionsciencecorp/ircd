@@ -23,8 +23,10 @@ Guides for running, operating, and extending dsc-ircd. Program source is AGPL-3.
 | [OPS-HANDBOOK.md](OPS-HANDBOOK.md) | Channel and network moderation |
 | [security.md](security.md) | Public-bind posture, secrets, limits |
 | [architecture.md](architecture.md) | Process shape: sessions, state, fanout, storage |
+| [EVENT-LOG.md](EVENT-LOG.md) | Sidecar event-log format and `[event_log]` writer |
 | [client.md](client.md) | `ircc` smoke client |
 | [TESTING.md](TESTING.md) | Unit, e2e, coverage, fuzz, CI |
+| [AERYN-FARM.md](AERYN-FARM.md) | Compile and test on newdev-aeryn; do not cargo-build on a tight coordinator disk |
 | [IRCTEST.md](IRCTEST.md) | progval/irctest controller and curated gate |
 | [PROTOCOL-MATRIX.md](PROTOCOL-MATRIX.md) | Conformance scorecard |
 | [REFERENCE.md](REFERENCE.md) | Why this server exists and what it refuses to copy |

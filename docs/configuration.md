@@ -91,6 +91,50 @@ When history is enabled, registration advertises `CHATHISTORY=200` and `MSGREFTY
 
 A client that negotiates `draft/chathistory` does **not** get JOIN auto-replay. It is expected to ask with `CHATHISTORY`.
 
+## `[event_log]`
+
+Local append-only NDJSON file for sidecars: one line per accepted `PRIVMSG`, `NOTICE`, and `TAGMSG`, channel and nick targets, with client `+` tags, plus `JOIN` / `PART` / `KICK` records for SASL-authenticated clients. Record format, msgid rules, and the sidecar contract are in [EVENT-LOG.md](EVENT-LOG.md).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enabled` | `false` | `true` turns on the writer, `dse-…` msgids for messages that have no history row, and `msgid` / `time` tags on every logged line relayed to recipients. |
+| `path` | `./data/events.ndjson` | Log file. Created `0600` if missing. Parent directory is created or set to `0700`. |
+
+A missing section means `enabled = false`. With the log off, wire output and msgids are the same as before the log existed.
+
+The file holds direct messages, which is why it is off by default. When `enabled = true` the server **refuses to start** (logs the reason, exits non-zero, binds nothing) if the file is group- or world-accessible, is not a regular file (symlink, FIFO, directory), or is locked by another running daemon. It does not chmod a loose file for you. This is stricter than `[history]`, which logs a warning and runs without history.
+
+There is no rotation, size cap, or reload. Stop the daemon before moving or truncating the file.
+
+## `[org]`
+
+Opt-in org-chat mode for a closed group whose members all have `[[accounts]]` entries. The client-visible rules are in [protocol.md § Org mode](protocol.md#org-mode).
+
+```toml
+[org]
+enabled = false
+path = "./data/org.sqlite3"
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enabled` | `false` | `true` requires SASL, binds each nick to its account, makes channels persistent, accepts DMs to offline accounts (with `[event_log]` on), and routes `+dsc/edit` messages outside history. |
+| `path` | `./data/org.sqlite3` | SQLite file for persistent channels. Created `0600` if missing. Parent directory is created or set to `0700`. |
+
+A missing section means `enabled = false`, and the server behaves exactly as it does without the section.
+
+With `enabled = true`, config load fails unless:
+
+- `[[accounts]]` has at least one entry (SASL is mandatory, so no one could log in otherwise);
+- every account `name` is a valid nick: ASCII letters, digits, `_`, `-`, at most `max_nick_length` characters;
+- no two account names are equal under ASCII case-folding.
+
+At startup the server opens the store and loads every channel into memory. If the file cannot be opened, or exists and is group- or world-accessible, the server **refuses to start**, the same policy as `[event_log]`.
+
+The store holds, per channel: name, topic, `+n` / `+t` / `+i`, ban masks, member accounts, operator accounts, and invited accounts. Session code never writes the file itself: it queues a snapshot of the changed channel to one writer thread, so no lock is held across disk I/O. Stop the daemon before copying or editing the file.
+
+Offline direct messages are only accepted when `[event_log] enabled = true`, because the event log is the only place they go. Without it, a message to an offline account is `401` as before.
+
 ## `[[accounts]]`
 
 Built-in SASL PLAIN accounts. Repeat the block per account.

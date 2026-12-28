@@ -6,7 +6,9 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use ircd::admission;
 use ircd::config::{self, Config};
+use ircd::event_log::EventLog;
 use ircd::history::HistoryStore;
+use ircd::org::OrgStore;
 use ircd::session;
 use ircd::state::Shared;
 use ircd::tls;
@@ -14,7 +16,7 @@ use ircd::ws;
 use ircd::VERSION;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 struct CliOverlay {
     config_path: Option<PathBuf>,
@@ -214,7 +216,46 @@ async fn main() -> Result<()> {
         None
     };
 
-    let shared = Arc::new(Mutex::new(Shared::new(Arc::clone(&cfg), history)));
+    // Stricter than history: an operator who enabled the log gets one or no server.
+    let event_log = if cfg.event_log.enabled {
+        match EventLog::open(&cfg.event_log.path) {
+            Ok(log) => {
+                info!("event log ndjson {}", cfg.event_log.path.display());
+                Some(Arc::new(log))
+            }
+            Err(e) => {
+                error!("event log enabled but cannot be opened; refusing to start: {e:#}");
+                return Err(e.context("event_log open"));
+            }
+        }
+    } else {
+        None
+    };
+
+    // Org mode keeps channels on disk; like the event log, an operator who
+    // turned it on gets persistent channels or no server.
+    let org = if cfg.org.enabled {
+        match OrgStore::open(&cfg.org.path) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(e) => {
+                error!("org mode enabled but store cannot be opened; refusing to start: {e:#}");
+                return Err(e.context("org store open"));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut state = Shared::new(Arc::clone(&cfg), history);
+    state.set_event_log(event_log);
+    if org.is_some() {
+        let loaded = state.set_org_store(org).context("org store load")?;
+        info!(
+            "org mode: {loaded} persistent channels from {}",
+            cfg.org.path.display()
+        );
+    }
+    let shared = Arc::new(Mutex::new(state));
     let handshake_sem = admission::handshake_semaphore(&cfg);
     let mut joins = tokio::task::JoinSet::new();
 

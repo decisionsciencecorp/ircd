@@ -24,6 +24,12 @@ pub struct Config {
     pub security: SecuritySection,
     #[serde(default)]
     pub websocket: WebSocketSection,
+    /// Local NDJSON event log for sidecars (docs/EVENT-LOG.md). Off by default.
+    #[serde(default)]
+    pub event_log: EventLogSection,
+    /// Opt-in org-chat mode (docs/protocol.md § Org mode). Off by default.
+    #[serde(default)]
+    pub org: OrgSection,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -272,6 +278,52 @@ impl Default for HistorySection {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct EventLogSection {
+    /// `true` turns on the writer, `dse` msgids, and wire msgid/time on logged lines.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_event_log_path")]
+    pub path: PathBuf,
+}
+
+fn default_event_log_path() -> PathBuf {
+    PathBuf::from("./data/events.ndjson")
+}
+
+impl Default for EventLogSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_event_log_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OrgSection {
+    /// `true`: SASL required, nick bound to account, persistent channels,
+    /// offline DMs (with the event log), and `+dsc/edit` routing.
+    #[serde(default)]
+    pub enabled: bool,
+    /// SQLite file for persistent channels (created `0600`, parent `0700`).
+    #[serde(default = "default_org_path")]
+    pub path: PathBuf,
+}
+
+fn default_org_path() -> PathBuf {
+    PathBuf::from("./data/org.sqlite3")
+}
+
+impl Default for OrgSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_org_path(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OperSection {
     /// When false, OPER always fails (no O-lines).
@@ -309,6 +361,8 @@ impl Default for Config {
             limits: LimitsSection::default(),
             security: SecuritySection::default(),
             websocket: WebSocketSection::default(),
+            event_log: EventLogSection::default(),
+            org: OrgSection::default(),
         }
     }
 }
@@ -348,6 +402,36 @@ impl Config {
         }
         if self.security.max_handshake_inflight == 0 {
             bail!("security.max_handshake_inflight must be >= 1");
+        }
+        if self.org.enabled {
+            self.validate_org_accounts()?;
+        }
+        Ok(())
+    }
+
+    /// `[org] enabled` binds nick to account, so every account name must be a
+    /// usable nick, and no two may collide under ASCII case-folding.
+    fn validate_org_accounts(&self) -> Result<()> {
+        if self.accounts.is_empty() {
+            bail!("org.enabled requires at least one [[accounts]] entry (SASL is mandatory)");
+        }
+        let max = self.server.max_nick_length;
+        let mut seen = std::collections::HashSet::new();
+        for a in &self.accounts {
+            if ircd_core::Nick::parse(&a.name, max).is_err() {
+                bail!(
+                    "org.enabled: account name {:?} is not a valid nick \
+                     (ASCII letters, digits, '_' or '-', 1..={max} chars)",
+                    a.name
+                );
+            }
+            if !seen.insert(a.name.to_ascii_lowercase()) {
+                bail!(
+                    "org.enabled: account name {:?} repeats another account name \
+                     (names compare ASCII case-insensitively)",
+                    a.name
+                );
+            }
         }
         Ok(())
     }
@@ -431,6 +515,126 @@ enabled = false
         .unwrap();
         let c = Config::load_file(f.path()).unwrap();
         assert_eq!(c.server.name, "ok.test");
+    }
+
+    #[test]
+    fn event_log_defaults_off_and_section_parses() {
+        let c = Config::default();
+        assert!(!c.event_log.enabled);
+        assert_eq!(c.event_log.path, PathBuf::from("./data/events.ndjson"));
+
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "ev.test"
+"#
+        )
+        .unwrap();
+        let c = Config::load_file(f.path()).unwrap();
+        assert!(!c.event_log.enabled, "missing section = defaults");
+        assert_eq!(c.event_log.path, PathBuf::from("./data/events.ndjson"));
+
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "ev.test"
+
+[event_log]
+enabled = true
+path = "/var/lib/ircd/ev.ndjson"
+future_key = 1
+"#
+        )
+        .unwrap();
+        let c = Config::load_file(f.path()).unwrap();
+        assert!(c.event_log.enabled);
+        assert_eq!(c.event_log.path, PathBuf::from("/var/lib/ircd/ev.ndjson"));
+
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "ev.test"
+
+[event_log]
+enabled = true
+"#
+        )
+        .unwrap();
+        let c = Config::load_file(f.path()).unwrap();
+        assert!(c.event_log.enabled);
+        assert_eq!(c.event_log.path, PathBuf::from("./data/events.ndjson"));
+    }
+
+    #[test]
+    fn org_defaults_off_and_section_parses() {
+        let c = Config::default();
+        assert!(!c.org.enabled);
+        assert_eq!(c.org.path, PathBuf::from("./data/org.sqlite3"));
+
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "org.test"
+
+[[accounts]]
+name = "alice"
+password = "pw"
+
+[org]
+enabled = true
+path = "/var/lib/ircd/org.sqlite3"
+"#
+        )
+        .unwrap();
+        let c = Config::load_file(f.path()).unwrap();
+        assert!(c.org.enabled);
+        assert_eq!(c.org.path, PathBuf::from("/var/lib/ircd/org.sqlite3"));
+    }
+
+    fn account(name: &str) -> AccountSection {
+        AccountSection {
+            name: name.into(),
+            password: "pw".into(),
+        }
+    }
+
+    #[test]
+    fn org_validates_account_names_as_nicks() {
+        let mut c = Config::default();
+        c.org.enabled = true;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("[[accounts]]"), "{err}");
+
+        c.accounts = vec![account("alice"), account("bob-2")];
+        c.validate().unwrap();
+
+        for bad in ["has space", "dot.name", "", "élan"] {
+            c.accounts = vec![account("alice"), account(bad)];
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("not a valid nick"), "{bad}: {err}");
+        }
+
+        c.server.max_nick_length = 4;
+        c.accounts = vec![account("alice")];
+        assert!(c.validate().is_err(), "longer than max_nick_length");
+        c.server.max_nick_length = 30;
+
+        c.accounts = vec![account("alice"), account("ALICE")];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("repeats"), "{err}");
+
+        // Off: names are not checked (default behavior unchanged).
+        c.org.enabled = false;
+        c.accounts = vec![account("has space")];
+        c.validate().unwrap();
     }
 
     #[test]

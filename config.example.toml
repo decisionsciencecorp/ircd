@@ -52,6 +52,22 @@ path = "./data/history.sqlite3"
 max_per_channel = 1000
 auto_replay_on_join = 50
 
+# Local append-only NDJSON event log for sidecars. See docs/EVENT-LOG.md.
+# Holds direct messages: off by default. When enabled, the file must be 0600
+# (a group/world-readable file stops the server from starting).
+[event_log]
+enabled = false
+path = "./data/events.ndjson"
+
+# Org-chat mode. Off by default; see docs/protocol.md (Org mode).
+# When enabled: SASL is required, the nick must equal the account name (every
+# [[accounts]] name must be a valid nick), channels persist across restarts in
+# this SQLite file (0600, parent 0700), and DMs to offline accounts are
+# accepted when [event_log] is also enabled.
+# [org]
+# enabled = false
+# path = "./data/org.sqlite3"
+
 # Built-in SASL PLAIN accounts (lab plaintext — do not reuse on a public host).
 [[accounts]]
 name = "alice"

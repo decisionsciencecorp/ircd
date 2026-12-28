@@ -24,7 +24,7 @@ Internal phase names (`F1`, `A6`, task numbers) in the tables below are the orig
 | Unreal module ecosystem parity | Ops reference only; not a GPL port checklist |
 | Choosing a public hostname and opening the port | Deployment. The protocol does not change. See [security.md](security.md). |
 | Ban/invite **exceptions** (`+e` / `+I`) | Optional; not claimed in `optional_behaviors` / IRCTEST allowlist |
-| Caps we do **not** advertise (`multi-prefix`, `echo-message`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `MONITOR`, STS, …) | NAK on REQ is correct until we implement + advertise |
+| Caps we do **not** advertise (`multi-prefix`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `MONITOR`, STS, …) | NAK on REQ is correct until we implement + advertise |
 | Full WHOX field set | **Not advertised** — classic WHO 352 only (F1c honesty) |
 
 ---
@@ -55,7 +55,7 @@ Internal phase names (`F1`, `A6`, task numbers) in the tables below are the orig
 | Direct user PRIVMSG | PASS | | — | curated `testPrivmsgToUser` |
 | NOTICE (channel + user) | PASS | No error replies (correct) | — | protocol e2e |
 | TAGMSG | PASS | Requires `message-tags`; C7 | — | `protocol_c7_e2e` |
-| Client-only `+` tag relay | PASS | Escape on relay (F2a) | F2a | `protocol_c7_e2e` |
+| Client-only `+` tag relay | PASS | Unescape + escape once on relay (F2a; double-escape fixed in #9020) | F2a | `protocol_c7_e2e`, `event_log_e2e` |
 | JOIN / PART / NICK fanout | PASS | ClientId identity; ascii casemap | — | Gate A / curated |
 | TOPIC | PASS | `+t` op check | — | protocol e2e |
 | KICK | PASS | Authoritative membership | — | protocol e2e |
@@ -85,6 +85,7 @@ Internal phase names (`F1`, `A6`, task numbers) in the tables below are the orig
 | `sasl=PLAIN` | when accounts | PASS | Chunked AUTHENTICATE; 905/906/907; TLS-only when required | F2c |
 | `draft/chathistory` | when history store live | PASS | CAP suppresses JOIN auto-replay when negotiated; verb itself is gated by live store + ISUPPORT `CHATHISTORY=` (see §D) | F3 |
 | `away-notify` | always | PASS | Shared-channel notify on set/clear/join; not to self | — |
+| `echo-message` | always | PASS | Sender gets its own accepted PRIVMSG / NOTICE / TAGMSG (channel and nick, including an offline org account) through its outbox, with the recipients' msgid / time / account / client tags; a message to oneself arrives once; no copy without the cap | `org_mode_e2e` |
 
 Do **not** advertise a new cap in the same commit that leaves behavior incomplete.
 
@@ -125,6 +126,25 @@ Do **not** advertise a new cap in the same commit that leaves behavior incomplet
 | TLS | PASS | Auth policy Gate A |
 | WebSocket / WSS | PASS (daemon) | irctest WS harness still UNSUPPORTED (controller allowlist) — F5 notes |
 | WS CRLF normalize | PASS | C13 |
+
+---
+
+## H. Org mode (`[org] enabled`, opt-in)
+
+Off by default; with it off none of these rows change behavior. Manual: [protocol.md § Org mode](protocol.md#org-mode).
+
+| Surface | Status | Evidence |
+|---------|--------|----------|
+| Registration requires SASL (`ERROR` otherwise) | PASS | `org_mode_e2e::org_mode_requires_sasl` |
+| Nick = account name (`432`), case change allowed | PASS | `org_mode_binds_nick_to_account` |
+| Same account reconnect replaces the older connection (one `QUIT`, `ERROR` to the old one) | PASS | `same_account_reconnect_replaces_stale_connection`, `org.rs` unit tests |
+| Persistent channels: topic, `+n`/`+t`/`+i`, bans, member / operator / invited accounts in SQLite | PASS | `channels_persist_across_restart_with_ops_and_modes`, `org.rs` store tests |
+| Creator account is operator; operator accounts re-opped on join; `MODE ±o` persisted | PASS | same, plus `org.rs` |
+| `+i` admits member and invited accounts; INVITE of an offline account | PASS | `invite_only_admits_members_after_disconnect_and_offline_invites` |
+| LIST and CHATHISTORY TARGETS hide `+i` channels from outsiders | PASS | `list_and_chathistory_targets_hide_invite_only_channels` |
+| PRIVMSG / TAGMSG to an offline account (event log on) | PASS | `offline_dm_is_logged_with_target_account`, `offline_dm_needs_org_mode_and_event_log` |
+| `+dsc/edit` not stored in history; `+dsc/delete` relayed | PASS | `edit_is_relayed_and_logged_but_not_stored_in_history` |
+| KICK of an account that is offline | MISSING | KICK needs the nick online; use `+b` or remove the account |
 
 ---
 

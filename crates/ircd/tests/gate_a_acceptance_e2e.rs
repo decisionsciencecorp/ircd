@@ -32,13 +32,13 @@ async fn a1_cap_ls_has_no_false_ads() {
         })
         .await;
         let blob = lines.join("\n");
-        for forbidden in ["multi-prefix", "echo-message"] {
+        for forbidden in ["multi-prefix", "account-notify", "extended-join"] {
             assert!(
                 !blob.contains(forbidden),
                 "false CAP ad {forbidden}: {blob}"
             );
         }
-        // C3 / F1a: these are advertised only with wire tests.
+        // C3 / F1a / org_mode_e2e: these are advertised only with wire tests.
         for required in [
             "cap-notify",
             "message-tags",
@@ -46,6 +46,7 @@ async fn a1_cap_ls_has_no_false_ads() {
             "account-tag",
             "batch",
             "away-notify",
+            "echo-message",
         ] {
             assert!(blob.contains(required), "missing CAP {required}: {blob}");
         }

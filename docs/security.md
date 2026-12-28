@@ -38,6 +38,7 @@ Certificates must be real for any client that verifies. `ircd gen-cert` is a lab
 
 - Config file mode `0600`. The server does not chmod your TOML for you.
 - TLS keys and the SQLite history file are refused if they are group- or world-accessible (`mode & 077 != 0`). The server creates new ones as `0600` inside a `0700` directory.
+- The `[event_log]` file (off by default) holds direct messages. The same mode rule applies, and a loose, non-regular, or already-locked log file stops the server from starting. Sidecars that read it must run as the same user and keep what they copy just as private. See [EVENT-LOG.md](EVENT-LOG.md).
 - Do not commit a filled-in `config.toml`. Commit `config.example.toml` only.
 - One O-line, stored in cleartext. Rotate it the way you rotate a host root password. There is no oper class and no hashed form in this version.
 

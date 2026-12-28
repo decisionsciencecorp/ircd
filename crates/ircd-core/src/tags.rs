@@ -120,6 +120,14 @@ pub fn unescape_tag_value(value: &str) -> Option<String> {
     Some(out)
 }
 
+/// Lenient [`unescape_tag_value`]: a lone trailing `\` (invalid escape) is
+/// dropped, as IRCv3 message-tags says, instead of failing.
+pub fn unescape_tag_value_lossy(value: &str) -> String {
+    unescape_tag_value(value)
+        .or_else(|| unescape_tag_value(value.strip_suffix('\\').unwrap_or("")))
+        .unwrap_or_default()
+}
+
 /// Max octets for the tag block (without leading `@`), per IRCv3 message-tags.
 pub const MAX_TAG_BLOCK_BYTES: usize = 4096;
 
@@ -149,7 +157,12 @@ pub fn validate_tag_block(tags: Option<&str>) -> Option<u16> {
     None
 }
 
-/// Escape client-only tag values in a tag block before relay.
+/// Normalize client-only tag values in a wire tag block before relay.
+///
+/// Input values are already wire-escaped (they come from the client's tag
+/// block), so each value is unescaped and then re-escaped. Escaping them again
+/// directly would double-escape (`a\sb` → `a\\sb`). A lone trailing `\` is
+/// dropped, matching the event log's `client_tags_map`.
 pub fn escape_client_tag_block(block: &str) -> String {
     let mut parts = Vec::new();
     for part in block.split(';') {
@@ -157,7 +170,8 @@ pub fn escape_client_tag_block(block: &str) -> String {
             continue;
         }
         if let Some((key, value)) = part.split_once('=') {
-            parts.push(format!("{key}={}", escape_tag_value(value)));
+            let value = escape_tag_value(&unescape_tag_value_lossy(value));
+            parts.push(format!("{key}={value}"));
         } else {
             parts.push(part.to_string());
         }
@@ -443,8 +457,36 @@ mod tests {
 
     #[test]
     fn escape_client_tag_block_spaces() {
-        let out = escape_client_tag_block("+draft/reply=a b");
+        // Input is the wire form; relay must not double-escape it (#9020).
+        let out = escape_client_tag_block("+draft/reply=a\\sb");
         assert_eq!(out, "+draft/reply=a\\sb");
+        assert_eq!(unescape_tag_value("a\\sb").unwrap(), "a b");
+    }
+
+    #[test]
+    fn escape_client_tag_block_roundtrips_each_escape() {
+        for (wire, value) in [
+            ("a\\:b", "a;b"),
+            ("a\\\\b", "a\\b"),
+            ("a\\rb", "a\rb"),
+            ("a\\nb", "a\nb"),
+            ("x\\s\\:\\\\\\r\\ny", "x ;\\\r\ny"),
+        ] {
+            let out = escape_client_tag_block(&format!("+k={wire}"));
+            assert_eq!(out, format!("+k={wire}"), "{wire}");
+            let relayed = out.strip_prefix("+k=").unwrap();
+            assert_eq!(unescape_tag_value(relayed).unwrap(), value, "{wire}");
+        }
+    }
+
+    #[test]
+    fn escape_client_tag_block_trailing_backslash_dropped() {
+        assert_eq!(escape_client_tag_block("+k=ab\\"), "+k=ab");
+        // Escaped backslash followed by a lone one: keep the escaped one.
+        assert_eq!(escape_client_tag_block("+k=a\\\\\\"), "+k=a\\\\");
+        assert_eq!(escape_client_tag_block("+k=\\"), "+k=");
+        assert_eq!(unescape_tag_value_lossy("ab\\"), "ab");
+        assert_eq!(unescape_tag_value_lossy("a\\sb"), "a b");
     }
 
     #[test]
@@ -452,7 +494,8 @@ mod tests {
         assert_eq!(unescape_tag_value("a\\zb").unwrap(), "azb");
         assert_eq!(validate_tag_block(Some("flag;+ok=1")), None);
         assert_eq!(validate_tag_block(Some("x=trailing\\")), Some(417));
-        assert_eq!(escape_client_tag_block("+flag;k=v w"), "+flag;k=v\\sw");
+        assert_eq!(escape_client_tag_block("+flag;k=v\\sw"), "+flag;k=v\\sw");
+        assert_eq!(escape_client_tag_block("+u=a\\zb;;+e="), "+u=azb;+e=");
     }
 
     #[test]

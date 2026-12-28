@@ -63,12 +63,14 @@ The controller raises `NotImplementedByController`, or simply does not claim the
 | WebSocket in irctest | Unsupported in the controller | The daemon speaks WebSocket. The irctest WebSocket harness is not wired. |
 | Services (Anope / Atheme) | Unsupported | No services controller. Marker `not services`. |
 | STS | Unsupported | Not advertised. `supports_sts = False`. |
-| `multi-prefix`, `echo-message`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `MONITOR` | Not advertised | `CAP REQ` of these is a `NAK`. |
+| `multi-prefix`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `MONITOR` | Not advertised | `CAP REQ` of these is a `NAK`. |
 | `+e` / `+I` | Absent | Not in `optional_behaviors`. |
 | Ergo- or implementation-specific tests | Out of scope | Excluded by marker. |
 | Connection `PASS` | Optional | Implemented when `server.password` is set. Lab configs leave it empty. |
 
 `away-notify` **is** advertised. It is covered in-tree by `protocol_f1a_e2e` and by the AWAY probes in the `-k` list.
+
+`echo-message` **is** advertised. It is covered in-tree by `org_mode_e2e` (`echo_message_copies_accepted_messages_to_sender_only_with_cap`). irctest's `echo-message` module is not in `-k` yet; add its cases once they pass against this controller.
 
 ## What the controller tells irctest
 
@@ -79,6 +81,7 @@ The controller raises `NotImplementedByController`, or simply does not claim the
 - `account-tag`
 - `batch`
 - `away-notify`
+- `echo-message`
 
 `cap-notify` is always on in the daemon and is not a member of that enum. `sasl` and `draft/chathistory` are omitted here because the generated lab config has no accounts and sets `[history] enabled = false`.
 

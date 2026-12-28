@@ -1,14 +1,128 @@
 //! Registration / welcome numerics (H-14).
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use ircd_core::numeric;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 use tracing::info;
 
+use crate::config::Config;
+use crate::org::{self, NickClaim, RegCheck};
+use crate::state::{ClientId, Shared};
 use crate::VERSION;
 
 /// Max CHATHISTORY limit advertised in 005 when history is enabled (matches `latest` clamp).
 pub const CHATHISTORY_ISUPPORT_MAX: usize = 200;
+
+/// What the session loop does after a registration attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegStep {
+    Continue,
+    /// `ERROR` was sent; close the connection.
+    Close,
+}
+
+/// Inputs of one registration attempt (NICK, USER, or CAP END).
+pub(crate) struct RegInput<'a> {
+    pub cfg: &'a Config,
+    pub shared: &'a Arc<Mutex<Shared>>,
+    pub conn_id: ClientId,
+    pub user: Option<&'a str>,
+    pub realname: Option<&'a str>,
+    pub cap_negotiating: bool,
+    pub account: Option<&'a str>,
+    pub has_history: bool,
+}
+
+/// Complete registration when NICK, USER, and CAP are done.
+///
+/// Org mode (`[org] enabled`) gates it first: no SASL login → `ERROR` and
+/// close; nick not the account name → `432` and the nick is cleared; nick held
+/// by another account → `433`. A connection of the same account holding the
+/// nick is replaced ([`org::claim_nick`]). Org off: plain [`try_register`].
+pub(crate) async fn register_step<W>(
+    writer: &mut W,
+    input: &RegInput<'_>,
+    registered: &mut bool,
+    nick: &mut Option<String>,
+) -> Result<RegStep>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let cfg = input.cfg;
+    let server_name = cfg.server.name.as_str();
+    let ready = !*registered && !input.cap_negotiating && input.user.is_some();
+    if cfg.org.enabled && ready {
+        if let Some(n) = nick.clone() {
+            match org::registration_check(input.account, &n) {
+                RegCheck::Ready => {}
+                RegCheck::NeedSasl => {
+                    writer
+                        .write_all(
+                            format!(
+                                "ERROR :Closing Link: {n} (SASL authentication required: \
+                                 CAP REQ sasl, then AUTHENTICATE PLAIN before CAP END)\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
+                    return Ok(RegStep::Close);
+                }
+                RegCheck::NickMismatch(acct) => {
+                    let reason = org::nick_mismatch_reason(&acct);
+                    writer
+                        .write_all(
+                            numeric(server_name, 432, &n, &[n.as_str(), reason.as_str()])
+                                .as_bytes(),
+                        )
+                        .await?;
+                    *nick = None;
+                    return Ok(RegStep::Continue);
+                }
+            }
+            let account = input.account.unwrap_or_default();
+            let claim = {
+                let mut g = input.shared.lock().await;
+                org::claim_nick(&mut g, input.conn_id, &n, account)
+            };
+            if claim == NickClaim::Taken {
+                writer
+                    .write_all(
+                        numeric(
+                            server_name,
+                            433,
+                            "*",
+                            &[n.as_str(), "Nickname is already in use"],
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                *nick = None;
+                return Ok(RegStep::Continue);
+            }
+            if let NickClaim::Claimed { evicted: Some(old) } = claim {
+                info!(account = %account, old_conn = old, "org: replaced older connection");
+            }
+        }
+    }
+    try_register(
+        writer,
+        server_name,
+        &cfg.server.motd,
+        registered,
+        nick.as_deref(),
+        input.user,
+        input.realname,
+        input.cap_negotiating,
+        cfg.server.max_nick_length,
+        cfg.server.max_channel_length,
+        input.has_history.then_some(CHATHISTORY_ISUPPORT_MAX),
+    )
+    .await?;
+    Ok(RegStep::Continue)
+}
 
 pub(crate) async fn try_register<W>(
     writer: &mut W,

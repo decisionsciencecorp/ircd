@@ -43,9 +43,48 @@ pub fn subprotocol_acceptable(offered: &[String], require_irc: bool) -> bool {
     select_irc_subprotocol(offered).is_some()
 }
 
+/// Handshake decision for the live acceptor.
+///
+/// The policy is enforced in org mode or once an Origin allowlist is set;
+/// otherwise existing clients keep working. Returns the subprotocol to echo.
+pub fn handshake_decision(
+    origin: Option<&str>,
+    offered: &[String],
+    cfg: &crate::config::WebSocketSection,
+    org: bool,
+) -> Result<Option<&'static str>, &'static str> {
+    if org || !cfg.allowed_origins.is_empty() {
+        if !origin_allowed(origin, &cfg.allowed_origins, cfg.allow_missing_origin) {
+            return Err("origin not allowed");
+        }
+        if !subprotocol_acceptable(offered, cfg.require_irc_subprotocol) {
+            return Err("irc subprotocol required");
+        }
+    }
+    Ok(select_irc_subprotocol(offered))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_decision_enforces_in_org_mode() {
+        let mut cfg = crate::config::WebSocketSection::default();
+        let irc = ["irc".to_string()];
+        assert_eq!(
+            handshake_decision(Some("https://x"), &irc, &cfg, false),
+            Ok(Some("irc"))
+        );
+        assert_eq!(handshake_decision(None, &[], &cfg, false), Ok(None));
+        assert!(handshake_decision(Some("https://x"), &irc, &cfg, true).is_err());
+        assert!(handshake_decision(None, &[], &cfg, true).is_err());
+        cfg.allowed_origins.push("https://x".into());
+        assert_eq!(
+            handshake_decision(Some("https://x"), &irc, &cfg, false),
+            Ok(Some("irc"))
+        );
+    }
 
     #[test]
     fn missing_origin_policy() {

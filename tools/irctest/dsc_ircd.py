@@ -26,6 +26,7 @@ ADVERTISED_CAPS = frozenset(
         Capabilities.ACCOUNT_TAG,
         Capabilities.AWAY_NOTIFY,
         Capabilities.BATCH,
+        Capabilities.ECHO_MESSAGE,
         Capabilities.MESSAGE_TAGS,
         Capabilities.SERVER_TIME,
     )

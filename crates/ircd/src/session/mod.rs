@@ -27,8 +27,11 @@ mod register;
 
 use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
 use io::{read_line_outcome, session_deadline_at, sleep_until_deadline, IoEvent, LineOutcome};
-use message::relay_client_tags;
-use register::try_register;
+use message::{
+    channel_echo_ids, dm_recipient_ids, log_accepted, log_joins_on_auth, log_membership,
+    relay_client_tags, Accepted,
+};
+use register::{register_step, RegInput, RegStep};
 
 pub async fn handle_client<R, W>(
     reader: R,
@@ -121,8 +124,14 @@ where
     let mut pass_ok = cfg.server.password.is_empty();
     let has_accounts = !cfg.accounts.is_empty();
     // Ads follow a live store, not cfg.history.enabled alone (open-fail → no ads).
-    let has_history = shared.lock().await.history_store().is_some();
+    // Event log (docs/EVENT-LOG.md) is fixed at startup; `None` = log off.
+    let (has_history, event_log) = {
+        let g = shared.lock().await;
+        (g.history_store().is_some(), g.event_log())
+    };
     let cap_list = advertised_caps(has_accounts, has_history);
+    // `[org] enabled` (crate::org). Off: every org hook below is a no-op.
+    let org_on = cfg.org.enabled;
 
     // Event-driven select! between member outbox and buffered reads (H-07/H-08 / C9).
     // Coverage must not dictate production scheduling — prefer outbox (biased).
@@ -269,24 +278,21 @@ where
                     .unwrap_or(false)
                     && pass_ok
                 {
-                    try_register(
-                        &mut writer,
-                        server_name,
-                        &cfg.server.motd,
-                        &mut registered,
-                        nick.as_deref(),
-                        user.as_deref(),
-                        realname.as_deref(),
+                    let input = RegInput {
+                        cfg: &cfg,
+                        shared: &shared,
+                        conn_id,
+                        user: user.as_deref(),
+                        realname: realname.as_deref(),
                         cap_negotiating,
-                        cfg.server.max_nick_length,
-                        cfg.server.max_channel_length,
-                        if has_history {
-                            Some(register::CHATHISTORY_ISUPPORT_MAX)
-                        } else {
-                            None
-                        },
-                    )
-                    .await?;
+                        account: account.as_deref(),
+                        has_history,
+                    };
+                    let step =
+                        register_step(&mut writer, &input, &mut registered, &mut nick).await?;
+                    if step == RegStep::Close {
+                        break 'session;
+                    }
                 }
                 continue;
             }
@@ -306,6 +312,7 @@ where
                         .await?;
                     continue;
                 }
+                let was_authenticated = account.is_some();
                 handle_authenticate(
                     &mut writer,
                     server_name,
@@ -320,6 +327,15 @@ where
                     conn_id,
                 )
                 .await?;
+                if !was_authenticated && account.is_some() && event_log.is_some() {
+                    let chans = shared.lock().await.channels_containing(conn_id);
+                    let prefix = format!(
+                        "{}!{}@dsc.local",
+                        nick.as_deref().unwrap_or("*"),
+                        user.as_deref().unwrap_or("user")
+                    );
+                    log_joins_on_auth(event_log.as_deref(), &prefix, account.as_deref(), chans);
+                }
                 continue;
             }
 
@@ -406,6 +422,46 @@ where
                 };
                 let desired = parsed.as_str().to_string();
                 let desired_key = parsed.key().as_str().to_string();
+                if org_on {
+                    // Org mode: the nick is the account name. Before SASL the
+                    // nick is only remembered; register_step checks and binds it.
+                    if let Some(reason) = crate::org::nick_refusal(account.as_deref(), &desired) {
+                        writer
+                            .write_all(
+                                numeric(
+                                    server_name,
+                                    432,
+                                    nick.as_deref().unwrap_or("*"),
+                                    &[desired.as_str(), reason.as_str()],
+                                )
+                                .as_bytes(),
+                            )
+                            .await?;
+                        continue;
+                    }
+                    if !registered {
+                        nick = Some(desired);
+                        if pass_ok {
+                            let input = RegInput {
+                                cfg: &cfg,
+                                shared: &shared,
+                                conn_id,
+                                user: user.as_deref(),
+                                realname: realname.as_deref(),
+                                cap_negotiating,
+                                account: account.as_deref(),
+                                has_history,
+                            };
+                            let step =
+                                register_step(&mut writer, &input, &mut registered, &mut nick)
+                                    .await?;
+                            if step == RegStep::Close {
+                                break 'session;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let old_nick = nick.clone();
                 let nick_taken = {
                     let mut g = shared.lock().await;
@@ -453,24 +509,21 @@ where
                     }
                 }
                 if pass_ok {
-                    try_register(
-                        &mut writer,
-                        server_name,
-                        &cfg.server.motd,
-                        &mut registered,
-                        nick.as_deref(),
-                        user.as_deref(),
-                        realname.as_deref(),
+                    let input = RegInput {
+                        cfg: &cfg,
+                        shared: &shared,
+                        conn_id,
+                        user: user.as_deref(),
+                        realname: realname.as_deref(),
                         cap_negotiating,
-                        cfg.server.max_nick_length,
-                        cfg.server.max_channel_length,
-                        if has_history {
-                            Some(register::CHATHISTORY_ISUPPORT_MAX)
-                        } else {
-                            None
-                        },
-                    )
-                    .await?;
+                        account: account.as_deref(),
+                        has_history,
+                    };
+                    let step =
+                        register_step(&mut writer, &input, &mut registered, &mut nick).await?;
+                    if step == RegStep::Close {
+                        break 'session;
+                    }
                 }
                 continue;
             }
@@ -534,24 +587,20 @@ where
                         .await?;
                     continue;
                 }
-                try_register(
-                    &mut writer,
-                    server_name,
-                    &cfg.server.motd,
-                    &mut registered,
-                    nick.as_deref(),
-                    user.as_deref(),
-                    realname.as_deref(),
+                let input = RegInput {
+                    cfg: &cfg,
+                    shared: &shared,
+                    conn_id,
+                    user: user.as_deref(),
+                    realname: realname.as_deref(),
                     cap_negotiating,
-                    cfg.server.max_nick_length,
-                    cfg.server.max_channel_length,
-                    if has_history {
-                        Some(register::CHATHISTORY_ISUPPORT_MAX)
-                    } else {
-                        None
-                    },
-                )
-                .await?;
+                    account: account.as_deref(),
+                    has_history,
+                };
+                let step = register_step(&mut writer, &input, &mut registered, &mut nick).await?;
+                if step == RegStep::Close {
+                    break 'session;
+                }
                 continue;
             }
 
@@ -635,6 +684,8 @@ where
                 let user_s = user.as_deref().unwrap_or("user");
                 let host = "dsc.local";
                 let prefix = format!("{nick_s}!{user_s}@{host}");
+                // IRCv3 echo-message: the sender gets a copy of what it sent.
+                let echo_on = has_cap(&enabled_caps, "echo-message");
 
                 match &cmd {
                     Command::Admin => {
@@ -782,6 +833,7 @@ where
                                     .await?;
                                 continue;
                             }
+                            let org_acct = crate::org::org_account(org_on, account.as_deref());
                             let join_result = {
                                 let mut g = shared.lock().await;
                                 // Ensure display nick is indexed before NAMES (first NICK may race).
@@ -806,6 +858,7 @@ where
                                         } else if ch.mode_i
                                             && !ch.invites.contains(&conn_id)
                                             && !is_oper
+                                            && !crate::org::admits_invite_only(ch, org_acct)
                                         {
                                             Some(473)
                                         } else {
@@ -826,7 +879,10 @@ where
                                                 let first = ch.members.is_empty();
                                                 ch.members.insert(conn_id);
                                                 ch.invites.remove(&conn_id);
-                                                if first {
+                                                // Org mode: op follows the operator accounts.
+                                                if crate::org::join_grants_op(
+                                                    ch, org_acct, !exists, first,
+                                                ) {
                                                     ch.ops.insert(conn_id);
                                                 }
                                                 (ch.topic.clone(), false)
@@ -835,6 +891,7 @@ where
                                         if over {
                                             Err(471)
                                         } else {
+                                            crate::org::persist(&g, chan);
                                             // Thin copy only — sort/@ format after lock drop (C10).
                                             let thin =
                                                 g.names_thin(chan).expect("channel just joined");
@@ -911,6 +968,13 @@ where
                                 Err(_) => continue,
                             };
                             channels.insert(chan.to_string());
+                            log_membership(
+                                event_log.as_deref(),
+                                "JOIN",
+                                &prefix,
+                                account.as_deref(),
+                                chan,
+                            );
                             let join_line = format!(":{prefix} JOIN :{chan}\r\n");
                             writer.write_all(join_line.as_bytes()).await?;
                             let _ = shared
@@ -1037,11 +1101,17 @@ where
                         // Cap `draft/chathistory` only gates JOIN auto-replay suppress.
                         if chathistory::is_targets(&msg.params) {
                             let rows = store.targets_async(limit).await.unwrap_or_default();
-                            // Only channels this client is on.
-                            let mine: Vec<_> = rows
-                                .into_iter()
-                                .filter(|(c, _, _)| channels.contains(c))
-                                .collect();
+                            // Channels this client is on; org mode adds the
+                            // account's channels and hides +i ones it may not see.
+                            let viewer = crate::org::org_account(org_on, account.as_deref());
+                            let mine: Vec<_> = {
+                                let g = shared.lock().await;
+                                rows.into_iter()
+                                    .filter(|(c, _, _)| {
+                                        crate::org::history_target_visible(&g, c, &channels, viewer)
+                                    })
+                                    .collect()
+                            };
                             chathistory::emit_targets_batch(
                                 &mut writer,
                                 server_name,
@@ -1134,38 +1204,63 @@ where
                                     .await?;
                                 continue;
                             }
+                            // Org mode: an edit (`+dsc/edit`) is relayed and logged,
+                            // never appended to channel history.
+                            let hist =
+                                hist.filter(|_| !crate::org::is_edit(org_on, msg.tags.as_deref()));
+                            let mut known = None;
                             let mut line = if let Some(store) = hist {
                                 match store
                                     .append_async(target.clone(), prefix.clone(), text.clone())
                                     .await
                                 {
-                                    Ok(h) => h.tagged_privmsg(),
-                                    Err(_) => format!(
-                                        ":{prefix} PRIVMSG {target} :{text}
-"
-                                    ),
+                                    Ok(h) => {
+                                        known = Some((h.msgid(), h.ts_ms));
+                                        h.tagged_privmsg()
+                                    }
+                                    Err(_) => format!(":{prefix} PRIVMSG {target} :{text}\r\n"),
                                 }
                             } else {
-                                format!(
-                                    ":{prefix} PRIVMSG {target} :{text}
-"
-                                )
+                                format!(":{prefix} PRIVMSG {target} :{text}\r\n")
                             };
+                            let ev = Accepted {
+                                command: "PRIVMSG",
+                                prefix: &prefix,
+                                account: account.as_deref(),
+                                target_account: None,
+                                target,
+                                text,
+                                msg: &msg,
+                            };
+                            line = log_accepted(event_log.as_deref(), line, known, &ev);
                             if let Some(acc) = account.as_deref() {
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
-                            let _ =
-                                shared
-                                    .lock()
-                                    .await
-                                    .fanout_channel(target.as_str(), &line, conn_id);
-                        } else {
-                            let tid = {
+                            let echo = channel_echo_ids(conn_id, echo_on);
+                            {
                                 let g = shared.lock().await;
-                                g.nick_id(&ascii_casefold(target))
+                                let _ = g.fanout_channel(target.as_str(), &line, conn_id);
+                                let _ = g.fanout_ids(&echo, &line);
+                            }
+                        } else {
+                            let resolved = {
+                                let g = shared.lock().await;
+                                g.nick_id_with_account(&ascii_casefold(target))
                             };
-                            let Some(tid) = tid else {
+                            // Org mode + event log: an offline configured account
+                            // is a valid target (logged, not delivered).
+                            let resolved = match resolved {
+                                Some((tid, acct)) => Some((Some(tid), acct)),
+                                None => crate::org::offline_dm_account(
+                                    org_on,
+                                    event_log.is_some(),
+                                    &cfg.accounts,
+                                    target,
+                                )
+                                .map(|acct| (None, Some(acct))),
+                            };
+                            let Some((tid, target_account)) = resolved else {
                                 writer
                                     .write_all(
                                         numeric(
@@ -1180,14 +1275,25 @@ where
                                 continue;
                             };
                             let mut line = format!(":{prefix} PRIVMSG {target} :{text}\r\n");
+                            let ev = Accepted {
+                                command: "PRIVMSG",
+                                prefix: &prefix,
+                                account: account.as_deref(),
+                                target_account: target_account.as_deref(),
+                                target,
+                                text,
+                                msg: &msg,
+                            };
+                            line = log_accepted(event_log.as_deref(), line, None, &ev);
                             if let Some(acc) = account.as_deref() {
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
+                            let ids = dm_recipient_ids(tid, conn_id, echo_on);
                             let away_reply = {
                                 let g = shared.lock().await;
-                                let away = g.away_message(tid).map(str::to_string);
-                                let _ = g.fanout_ids(&[tid], &line);
+                                let away = tid.and_then(|t| g.away_message(t)).map(str::to_string);
+                                let _ = g.fanout_ids(&ids, &line);
                                 away
                             };
                             if let Some(msg) = away_reply.as_deref() {
@@ -1256,21 +1362,42 @@ where
                                 continue;
                             }
                             let mut line = format!(":{prefix} TAGMSG {target} :{text}\r\n");
+                            let ev = Accepted {
+                                command: "TAGMSG",
+                                prefix: &prefix,
+                                account: account.as_deref(),
+                                target_account: None,
+                                target,
+                                text,
+                                msg: &msg,
+                            };
+                            line = log_accepted(event_log.as_deref(), line, None, &ev);
                             if let Some(acc) = account.as_deref() {
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
-                            let _ =
-                                shared
-                                    .lock()
-                                    .await
-                                    .fanout_channel(target.as_str(), &line, conn_id);
-                        } else {
-                            let tid = {
+                            let echo = channel_echo_ids(conn_id, echo_on);
+                            {
                                 let g = shared.lock().await;
-                                g.nick_id(&ascii_casefold(target))
+                                let _ = g.fanout_channel(target.as_str(), &line, conn_id);
+                                let _ = g.fanout_ids(&echo, &line);
+                            }
+                        } else {
+                            let resolved = {
+                                let g = shared.lock().await;
+                                g.nick_id_with_account(&ascii_casefold(target))
                             };
-                            let Some(tid) = tid else {
+                            let resolved = match resolved {
+                                Some((tid, acct)) => Some((Some(tid), acct)),
+                                None => crate::org::offline_dm_account(
+                                    org_on,
+                                    event_log.is_some(),
+                                    &cfg.accounts,
+                                    target,
+                                )
+                                .map(|acct| (None, Some(acct))),
+                            };
+                            let Some((tid, target_account)) = resolved else {
                                 writer
                                     .write_all(
                                         numeric(
@@ -1285,11 +1412,22 @@ where
                                 continue;
                             };
                             let mut line = format!(":{prefix} TAGMSG {target} :{text}\r\n");
+                            let ev = Accepted {
+                                command: "TAGMSG",
+                                prefix: &prefix,
+                                account: account.as_deref(),
+                                target_account: target_account.as_deref(),
+                                target,
+                                text,
+                                msg: &msg,
+                            };
+                            line = log_accepted(event_log.as_deref(), line, None, &ev);
                             if let Some(acc) = account.as_deref() {
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
-                            let _ = shared.lock().await.fanout_ids(&[tid], &line);
+                            let ids = dm_recipient_ids(tid, conn_id, echo_on);
+                            let _ = shared.lock().await.fanout_ids(&ids, &line);
                         }
                         continue;
                     }
@@ -1346,11 +1484,21 @@ where
                             let _ = g.fanout_channel(chan.as_str(), &line, conn_id);
                             if let Some(ch) = g.channel_mut(chan) {
                                 ch.remove_member(conn_id);
-                                if ch.members.is_empty() {
-                                    g.remove_channel(chan);
-                                }
+                                crate::org::on_leave(
+                                    ch,
+                                    crate::org::org_account(org_on, account.as_deref()),
+                                );
                             }
+                            crate::org::persist(&g, chan);
+                            g.remove_channel_if_empty(chan);
                         }
+                        log_membership(
+                            event_log.as_deref(),
+                            "PART",
+                            &prefix,
+                            account.as_deref(),
+                            chan,
+                        );
                         continue;
                     }
 
@@ -1457,6 +1605,7 @@ where
                                     ch.topic = Some(new_topic.clone());
                                 }
                             }
+                            crate::org::persist(&g, chan);
                         }
                         let line = format!(":{prefix} TOPIC {chan} :{new_topic}\r\n");
                         writer.write_all(line.as_bytes()).await?;
@@ -1555,15 +1704,27 @@ where
                             for tx in senders {
                                 let _ = tx.try_send(std::sync::Arc::clone(&payload));
                             }
-                            {
+                            let kicked_account = {
                                 let mut g = shared.lock().await;
+                                let kicked = g.account_name(tid).map(str::to_string);
                                 if let Some(ch) = g.channel_mut(chan.as_str()) {
                                     ch.remove_member(tid);
-                                    if ch.members.is_empty() {
-                                        g.remove_channel(chan.as_str());
-                                    }
+                                    crate::org::on_leave(
+                                        ch,
+                                        crate::org::org_account(org_on, kicked.as_deref()),
+                                    );
                                 }
-                            }
+                                crate::org::persist(&g, chan);
+                                g.remove_channel_if_empty(chan.as_str());
+                                kicked
+                            };
+                            log_membership(
+                                event_log.as_deref(),
+                                "KICK",
+                                &prefix,
+                                kicked_account.as_deref(),
+                                chan,
+                            );
                         }
                         // Deliver to kicker too (standard).
                         writer.write_all(line.as_bytes()).await?;
@@ -1665,6 +1826,9 @@ where
                                             .await?;
                                         continue;
                                     };
+                                    let tid_account =
+                                        crate::org::org_account(org_on, g.account_name(tid))
+                                            .map(str::to_string);
                                     let Some(chan) = g.channel_mut(target.as_str()) else {
                                         continue;
                                     };
@@ -1692,6 +1856,7 @@ where
                                     } else {
                                         chan.ops.remove(&tid);
                                     }
+                                    crate::org::set_op(chan, tid_account.as_deref(), adding);
                                     push_letter(&mut applied, adding, 'o');
                                     applied_args.push(who);
                                 }
@@ -1787,11 +1952,11 @@ where
                             };
                             let line = format!(":{prefix} MODE {target} {applied}{args}\r\n");
                             writer.write_all(line.as_bytes()).await?;
-                            let _ =
-                                shared
-                                    .lock()
-                                    .await
-                                    .fanout_channel(target.as_str(), &line, conn_id);
+                            {
+                                let g = shared.lock().await;
+                                crate::org::persist(&g, target);
+                                let _ = g.fanout_channel(target.as_str(), &line, conn_id);
+                            }
                         }
                         continue;
                     }
@@ -1813,6 +1978,8 @@ where
                             continue;
                         };
                         // F1b: Modern numerics — 403/442/482/401/443 then 341 + INVITE.
+                        // Org mode: the invited account is recorded, and a
+                        // configured account may be invited while offline.
                         let decision = {
                             let g = shared.lock().await;
                             match g.channel(chan.as_str()) {
@@ -1821,10 +1988,17 @@ where
                                 Some(ch) if !(is_oper || ch.is_op(conn_id) || !ch.mode_i) => {
                                     Err(482)
                                 }
-                                Some(ch) => match g.nick_id(&ascii_casefold(who)) {
+                                Some(ch) => match g.nick_id_with_account(&ascii_casefold(who)) {
+                                    Some((tid, _)) if ch.members.contains(&tid) => Err(443),
+                                    Some((tid, acct)) => Ok((Some(tid), acct)),
+                                    None if org_on => {
+                                        match crate::org::configured_account(&cfg.accounts, who) {
+                                            None => Err(401),
+                                            Some(a) if ch.accounts.members.contains(a) => Err(443),
+                                            Some(a) => Ok((None, Some(a.to_string()))),
+                                        }
+                                    }
                                     None => Err(401),
-                                    Some(tid) if ch.members.contains(&tid) => Err(443),
-                                    Some(tid) => Ok(tid),
                                 },
                             }
                         };
@@ -1895,12 +2069,22 @@ where
                                     .await?;
                             }
                             Err(_) => {}
-                            Ok(tid) => {
+                            Ok((tid, invited_account)) => {
                                 {
                                     let mut g = shared.lock().await;
                                     if let Some(ch) = g.channel_mut(chan.as_str()) {
-                                        ch.invites.insert(tid);
+                                        if let Some(t) = tid {
+                                            ch.invites.insert(t);
+                                        }
+                                        crate::org::on_invite(
+                                            ch,
+                                            crate::org::org_account(
+                                                org_on,
+                                                invited_account.as_deref(),
+                                            ),
+                                        );
                                     }
+                                    crate::org::persist(&g, chan);
                                 }
                                 writer
                                     .write_all(
@@ -1914,7 +2098,8 @@ where
                                     )
                                     .await?;
                                 let line = format!(":{prefix} INVITE {who} :{chan}\r\n");
-                                let _ = shared.lock().await.fanout_ids(&[tid], &line);
+                                let ids: Vec<_> = tid.into_iter().collect();
+                                let _ = shared.lock().await.fanout_ids(&ids, &line);
                             }
                         }
                         continue;
@@ -1940,22 +2125,44 @@ where
                             };
                             if allowed {
                                 let mut line = format!(":{prefix} NOTICE {target} :{text}\r\n");
+                                let ev = Accepted {
+                                    command: "NOTICE",
+                                    prefix: &prefix,
+                                    account: account.as_deref(),
+                                    target_account: None,
+                                    target,
+                                    text,
+                                    msg: &msg,
+                                };
+                                line = log_accepted(event_log.as_deref(), line, None, &ev);
                                 line = relay_client_tags(line, &msg, &enabled_caps);
-                                let _ = shared.lock().await.fanout_channel(
-                                    target.as_str(),
-                                    &line,
-                                    conn_id,
-                                );
+                                let echo = channel_echo_ids(conn_id, echo_on);
+                                {
+                                    let g = shared.lock().await;
+                                    let _ = g.fanout_channel(target.as_str(), &line, conn_id);
+                                    let _ = g.fanout_ids(&echo, &line);
+                                }
                             }
                         } else {
-                            let tid = {
+                            let resolved = {
                                 let g = shared.lock().await;
-                                g.nick_id(&ascii_casefold(target))
+                                g.nick_id_with_account(&ascii_casefold(target))
                             };
-                            if let Some(tid) = tid {
+                            if let Some((tid, target_account)) = resolved {
                                 let mut line = format!(":{prefix} NOTICE {target} :{text}\r\n");
+                                let ev = Accepted {
+                                    command: "NOTICE",
+                                    prefix: &prefix,
+                                    account: account.as_deref(),
+                                    target_account: target_account.as_deref(),
+                                    target,
+                                    text,
+                                    msg: &msg,
+                                };
+                                line = log_accepted(event_log.as_deref(), line, None, &ev);
                                 line = relay_client_tags(line, &msg, &enabled_caps);
-                                let _ = shared.lock().await.fanout_ids(&[tid], &line);
+                                let ids = dm_recipient_ids(Some(tid), conn_id, echo_on);
+                                let _ = shared.lock().await.fanout_ids(&ids, &line);
                             }
                         }
                         continue;
@@ -2026,7 +2233,8 @@ where
                         let rows = {
                             let g = shared.lock().await;
                             let filter = msg.params.first().cloned();
-                            g.list_rows(filter.as_deref())
+                            let viewer = crate::org::org_account(org_on, account.as_deref());
+                            crate::org::list_rows(&g, filter.as_deref(), viewer)
                         };
                         for (name, n, topic) in rows {
                             let n_s = n.to_string();
@@ -2642,6 +2850,16 @@ where
             let line = format!(":{n}!{user_s}@dsc.local QUIT :{reason}\r\n");
             let payload: std::sync::Arc<str> = std::sync::Arc::from(line.as_str());
             for chan in &channels {
+                // Org mode: a connection replaced by a newer one of the same
+                // account was already removed (and its QUIT sent) by
+                // crate::org::claim_nick; do not announce it twice.
+                let still_member = g
+                    .channel(chan)
+                    .map(|c| c.members.contains(&conn_id))
+                    .unwrap_or(false);
+                if org_on && !still_member {
+                    continue;
+                }
                 let ids = g.channel_member_ids(chan, conn_id);
                 let senders = g.clone_outboxes_for(&ids);
                 for tx in senders {
@@ -2730,6 +2948,7 @@ mod tests {
         assert!(with.iter().any(|c| c == "draft/chathistory"));
         assert!(with.iter().any(|c| c == "account-tag"));
         assert!(with.iter().any(|c| c == "server-time"));
+        assert!(with.iter().any(|c| c == "echo-message"));
         assert!(!with.iter().any(|c| c == "multi-prefix"));
         let with_no_hist = advertised_caps(true, false);
         assert!(!with_no_hist.iter().any(|c| c == "draft/chathistory"));

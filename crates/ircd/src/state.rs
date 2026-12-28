@@ -7,7 +7,9 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::config::Config;
+use crate::event_log::EventLog;
 use crate::history::HistoryStore;
+use crate::org::{AccountSets, OrgStore};
 
 /// Stable connection identity for authorization and membership (not display nick).
 pub type ClientId = u64;
@@ -37,6 +39,9 @@ pub struct ChannelState {
     pub bans: HashSet<String>,
     /// Pending invites (ClientId) cleared on JOIN or channel destroy.
     pub invites: HashSet<ClientId>,
+    /// `[org] enabled`: durable member / operator / invited accounts
+    /// (`crate::org`). Always empty when org mode is off.
+    pub accounts: AccountSets,
 }
 
 impl Default for ChannelState {
@@ -50,6 +55,7 @@ impl Default for ChannelState {
             mode_i: false,
             bans: HashSet::new(),
             invites: HashSet::new(),
+            accounts: AccountSets::default(),
         }
     }
 }
@@ -247,6 +253,10 @@ pub struct Shared {
     usernames: HashMap<ClientId, String>,
     config: Arc<Config>,
     history: Option<Arc<HistoryStore>>,
+    /// Sidecar NDJSON writer when `[event_log] enabled` (docs/EVENT-LOG.md).
+    event_log: Option<Arc<EventLog>>,
+    /// Persistent channel store when `[org] enabled` (`crate::org`).
+    org: Option<Arc<OrgStore>>,
     ip_counts: HashMap<String, usize>,
     client_count: usize,
 }
@@ -268,6 +278,8 @@ impl Shared {
             usernames: HashMap::new(),
             config,
             history,
+            event_log: None,
+            org: None,
             ip_counts: HashMap::new(),
             client_count: 0,
         }
@@ -285,6 +297,39 @@ impl Shared {
 
     pub fn history_store(&self) -> Option<Arc<HistoryStore>> {
         self.history.clone()
+    }
+
+    /// Attach the event-log writer (startup only; `None` = log off).
+    pub fn set_event_log(&mut self, log: Option<Arc<EventLog>>) {
+        self.event_log = log;
+    }
+
+    pub fn event_log(&self) -> Option<Arc<EventLog>> {
+        self.event_log.clone()
+    }
+
+    /// Attach the org-mode channel store (startup only) and load every
+    /// persisted channel into memory. Returns how many were loaded.
+    pub fn set_org_store(&mut self, store: Option<Arc<OrgStore>>) -> anyhow::Result<usize> {
+        let mut loaded = 0;
+        if let Some(store) = &store {
+            for ch in store.load()? {
+                let name = ch.name.clone();
+                self.channels.insert(name, ch.into_state());
+                loaded += 1;
+            }
+        }
+        self.org = store;
+        Ok(loaded)
+    }
+
+    pub fn org_store(&self) -> Option<&OrgStore> {
+        self.org.as_deref()
+    }
+
+    /// `[org] enabled`: channels persist when empty.
+    pub fn org_enabled(&self) -> bool {
+        self.config.org.enabled
     }
 
     pub fn subscribe_bus(&self) -> broadcast::Receiver<BusMsg> {
@@ -328,7 +373,11 @@ impl Shared {
         self.channels.keys().cloned().collect()
     }
 
+    /// Drop a channel with no connected members. Org mode keeps it.
     pub fn remove_channel_if_empty(&mut self, name: &str) {
+        if self.org_enabled() {
+            return;
+        }
         if self
             .channels
             .get(name)
@@ -349,6 +398,13 @@ impl Shared {
 
     pub fn nick_id(&self, folded_key: &str) -> Option<ClientId> {
         self.nicks.get(folded_key).copied()
+    }
+
+    /// Resolve a folded nick and that connection's SASL account in one lookup
+    /// (event-log `target_account`, docs/EVENT-LOG.md).
+    pub fn nick_id_with_account(&self, folded_key: &str) -> Option<(ClientId, Option<String>)> {
+        let id = self.nick_id(folded_key)?;
+        Some((id, self.account_name(id).map(str::to_string)))
     }
 
     pub fn display_nick(&self, id: ClientId) -> Option<&str> {
@@ -692,6 +748,52 @@ mod tests {
         nicks.insert("OpOld".into(), 99);
         assert!(!ch.members.contains(&99));
         assert!(!ch.is_op(99));
+    }
+
+    #[test]
+    fn nick_id_with_account_reads_recipient_account() {
+        let mut s = Shared::new(Arc::new(Config::default()), None);
+        assert_eq!(s.nick_id_with_account("ghost"), None);
+        s.set_nick(3, "Bob".into());
+        assert_eq!(s.nick_id_with_account("bob"), Some((3, None)));
+        s.set_account(3, "bobacct".into());
+        assert_eq!(
+            s.nick_id_with_account("bob"),
+            Some((3, Some("bobacct".to_string())))
+        );
+    }
+
+    #[test]
+    fn org_mode_keeps_empty_channels_and_loads_store() {
+        let mut s = Shared::new(Arc::new(Config::default()), None);
+        assert!(!s.org_enabled());
+        assert!(s.org_store().is_none());
+        assert_eq!(s.set_org_store(None).unwrap(), 0);
+        s.channel_or_default("#gone".into());
+        s.remove_channel_if_empty("#gone");
+        assert!(!s.has_channel("#gone"), "legacy: empty channel removed");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(OrgStore::open(&dir.path().join("org.sqlite3")).unwrap());
+        let mut ch = ChannelState {
+            topic: Some("kept".into()),
+            ..ChannelState::default()
+        };
+        ch.accounts.members.insert("alice".into());
+        store.save(crate::org::PersistedChannel::from_state("#kept", &ch));
+
+        let mut cfg = Config::default();
+        cfg.org.enabled = true;
+        let mut s = Shared::new(Arc::new(cfg), None);
+        assert!(s.org_enabled());
+        assert_eq!(s.set_org_store(Some(Arc::clone(&store))).unwrap(), 1);
+        assert!(s.org_store().is_some());
+        let kept = s.channel("#kept").unwrap();
+        assert_eq!(kept.topic.as_deref(), Some("kept"));
+        assert!(kept.members.is_empty());
+        assert!(kept.accounts.members.contains("alice"));
+        s.remove_channel_if_empty("#kept");
+        assert!(s.has_channel("#kept"), "org: empty channel persists");
     }
 
     #[test]

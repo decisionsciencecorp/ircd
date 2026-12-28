@@ -7,6 +7,8 @@ use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
@@ -31,52 +33,92 @@ where
     // Bound hostile browser frames (H-02). Classic IRC line budget is smaller; allow tagged headroom.
     ws_cfg.max_message_size = Some(64 * 1024);
     ws_cfg.max_frame_size = Some(64 * 1024);
-    let ws = tokio_tungstenite::accept_async_with_config(stream, Some(ws_cfg)).await?;
+    let cfg = shared.lock().await.config();
+    let policy = cfg.websocket.clone();
+    let org = cfg.org.enabled;
+    let check = move |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
+        let h = req.headers();
+        let origin = h.get("origin").and_then(|v| v.to_str().ok());
+        let offered: Vec<String> = h
+            .get_all("sec-websocket-protocol")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        match crate::ws_policy::handshake_decision(origin, &offered, &policy, org) {
+            Ok(proto) => {
+                if let Some(p) = proto {
+                    resp.headers_mut()
+                        .insert("sec-websocket-protocol", HeaderValue::from_static(p));
+                }
+                Ok(resp)
+            }
+            Err(reason) => {
+                let mut err = ErrorResponse::new(Some(reason.to_string()));
+                *err.status_mut() = StatusCode::FORBIDDEN;
+                Err(err)
+            }
+        }
+    };
+    let timeout = admission::handshake_timeout(&cfg);
+    let upgrade = tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(ws_cfg));
+    let ws = match tokio::time::timeout(timeout, upgrade).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(e)) => {
+            shared.lock().await.release(peer);
+            return Err(e.into());
+        }
+        Err(_) => {
+            shared.lock().await.release(peer);
+            anyhow::bail!("websocket handshake timed out");
+        }
+    };
     let (mut sink, mut ws_stream) = ws.split();
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (duplex_r, mut duplex_w) = tokio::io::split(client);
 
     // WebSocket → duplex (normalize to CRLF lines)
     let inbound = tokio::spawn(async move {
-        while let Some(item) = ws_stream.next().await {
+        'pump: while let Some(item) = ws_stream.next().await {
             match item {
                 Ok(Message::Text(text)) => {
                     if text.len() > 64 * 1024 {
-                        return;
+                        break 'pump;
                     }
                     for line in normalize_ws_irc_lines(&text) {
                         if line.len() > 8192 {
-                            return;
+                            break 'pump;
                         }
                         let mut out = line.to_string();
                         out.push_str("\r\n");
                         if duplex_w.write_all(out.as_bytes()).await.is_err() {
-                            return;
+                            break 'pump;
                         }
                     }
                 }
                 Ok(Message::Binary(bin)) => {
                     if let Ok(text) = std::str::from_utf8(&bin) {
                         if text.len() > 64 * 1024 {
-                            return;
+                            break 'pump;
                         }
                         for line in normalize_ws_irc_lines(text) {
                             if line.len() > 8192 {
-                                return;
+                                break 'pump;
                             }
                             let mut out = line.to_string();
                             out.push_str("\r\n");
                             if duplex_w.write_all(out.as_bytes()).await.is_err() {
-                                return;
+                                break 'pump;
                             }
                         }
                     }
                 }
-                Ok(Message::Close(_)) | Err(_) => return,
+                Ok(Message::Close(_)) | Err(_) => break 'pump,
                 // Ping/Pong: tungstenite may surface these; IRC clients usually idle on IRC PING.
                 _ => {}
             }
         }
+        // The outbound half keeps the duplex open; signal EOF explicitly.
+        let _ = duplex_w.shutdown().await;
     });
 
     // duplex → WebSocket (one IRC line per text frame)
@@ -174,6 +216,32 @@ pub fn evaluate_ws_handshake(
 mod eval_tests {
     use super::*;
     use crate::config::WebSocketSection;
+
+    #[tokio::test]
+    async fn closing_the_websocket_ends_the_session() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::new(crate::config::Config::default()),
+            None,
+        )));
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let task = tokio::spawn(handle_websocket(server, peer, Arc::clone(&shared), false));
+        let mut req = "ws://localhost/".into_client_request().unwrap();
+        req.headers_mut()
+            .insert("sec-websocket-protocol", HeaderValue::from_static("irc"));
+        let (mut ws, resp) = tokio_tungstenite::client_async(req, client).await.unwrap();
+        assert_eq!(resp.headers()["sec-websocket-protocol"], "irc");
+        ws.send(Message::Text("NICK wsuser".into())).await.unwrap();
+        ws.send(Message::Text("USER w 0 * :W".into()))
+            .await
+            .unwrap();
+        ws.next().await.unwrap().unwrap();
+        drop(ws);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("session ends after the websocket closes");
+    }
 
     #[test]
     fn evaluate_ws_handshake_respects_policy() {

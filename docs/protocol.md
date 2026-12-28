@@ -43,7 +43,7 @@ Registration must finish within `registration_timeout_secs` (default 60) or the 
 | Channel length | `max_channel_length` (default 50), including `#` |
 | Channel charset | No spaces, commas, or control characters |
 
-The first client to join a new channel receives channel operator (`+o`). Nick changes keep the same connection identity, so ops stay with the connection rather than the old nick string.
+The first client to join a new channel receives channel operator (`+o`). In [org mode](#org-mode) op follows operator accounts instead. Nick changes keep the same connection identity, so ops stay with the connection rather than the old nick string.
 
 `ISUPPORT` also includes `UTF8ONLY` and `UTF8MAPPING=rfc8265`. Nick validation is still the ASCII charset above. Do not send a non-ASCII nick and expect it to register.
 
@@ -96,10 +96,11 @@ MSGREFTYPES=msgid,timestamp
 | `account-tag` | always | `account` tag on messages from a SASL-authenticated client, and WHOIS `330`. |
 | `batch` | always | `CHATHISTORY` replies are wrapped in `BATCH +/-` of type `draft/chathistory`, with `@batch=` on the inner lines. |
 | `away-notify` | always | `AWAY` / unaway is sent to other clients who share a channel. Not echoed to yourself. |
+| `echo-message` | always | You receive a copy of each `PRIVMSG`, `NOTICE`, and `TAGMSG` you send that the server accepted. See [Echo message](#echo-message). |
 | `sasl=PLAIN` | at least one `[[accounts]]` entry | `AUTHENTICATE` with mechanism `PLAIN` only. |
 | `draft/chathistory` | history store enabled | Negotiating it suppresses JOIN auto-replay. The `CHATHISTORY` verb itself follows the history store, not only this cap. |
 
-Capabilities that are **not** advertised (`multi-prefix`, `echo-message`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `sasl` mechanisms other than PLAIN, STS, and others) `NAK` if requested. Do not treat a `NAK` as a server bug.
+Capabilities that are **not** advertised (`multi-prefix`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `sasl` mechanisms other than PLAIN, STS, and others) `NAK` if requested. Do not treat a `NAK` as a server bug.
 
 ## Commands
 
@@ -204,13 +205,71 @@ JOIN auto-replay sends the last `auto_replay_on_join` messages (default 50, max 
 
 ## Message tags
 
-With `message-tags`, a client may send tags on `PRIVMSG`, `NOTICE`, and `TAGMSG`. Client-only tags (the name starts with `+`) are relayed to other clients. The server adds `msgid`, `time` (when `server-time` is on), `account` (when `account-tag` is on and the sender authenticated), and `batch` on history playback.
+With `message-tags`, a client may send tags on `PRIVMSG`, `NOTICE`, and `TAGMSG`. Client-only tags (the name starts with `+`) are relayed to other clients. The server adds `time` (when `server-time` is on), `account` on `PRIVMSG` and `TAGMSG` (when `account-tag` is on and the sender authenticated), and `batch` on history playback.
 
-Tag values are escaped on relay per the IRCv3 message-tags escaping rules.
+`msgid` is not on every message. A channel `PRIVMSG` stored in history carries `msgid=dsc…` and its stored `time`. Nick `PRIVMSG`, `NOTICE`, and `TAGMSG` carry no `msgid` unless `[event_log] enabled = true`; then every logged message carries a `msgid` (`dsc…` or `dse-…`) and the matching `time`, so replies and reactions can reference it. A `dse-…` id cannot be used as a `CHATHISTORY` selector. See [EVENT-LOG.md](EVENT-LOG.md).
+
+With `echo-message` on, the sender's own copy carries the same `msgid`, `time`, `account`, and client tags the recipients get. A client can match its pending message to the echo by content, then use the echoed `msgid` for later replies, reactions, edits, and deletes.
+
+Client `+` tag values are relayed with the same meaning the sender gave them: each value is unescaped and escaped again once per the IRCv3 message-tags rules, so `+note=a\sb` arrives as `+note=a\sb`. A lone trailing `\` is dropped.
+
+## Echo message
+
+With `echo-message` enabled, every `PRIVMSG`, `NOTICE`, and `TAGMSG` you send that the server **accepts** comes back to you, to channels and to nicks alike. It arrives through your own outbound queue, after the server has built the line every recipient gets, so tags are filtered by your own capabilities exactly as for any other incoming line.
+
+- A message the server rejects (`401`, `404`, `461`, a `NOTICE` dropped silently) is not echoed.
+- A message to your own nick arrives once, not twice.
+- A message to an offline account in [org mode](#org-mode) is echoed, though no one else receives it yet.
+- Without the capability nothing changes: you do not see your own messages.
 
 ## Away notify
 
 `AWAY :lunch` sets the status. `AWAY` with no parameter clears it. Clients who share a channel and who enabled `away-notify` see the change. The sender does not get a copy of their own notify. `WHO` and `WHOIS` reflect the same flag even for clients that did not enable the capability.
+
+## Org mode
+
+`[org] enabled = true` turns the server into a closed chat for the people in `[[accounts]]` ([configuration.md](configuration.md#org)). It is off by default. Everything in this section applies only when it is on.
+
+### Login and nick
+
+- **SASL is required.** Registration does not finish without a successful `AUTHENTICATE PLAIN`. A client that completes `NICK` / `USER` / `CAP END` without logging in receives `ERROR :Closing Link: <nick> (SASL authentication required: …)` and is disconnected. Send `CAP LS 302`, `CAP REQ :sasl …`, `AUTHENTICATE`, then `CAP END`.
+- **The nick is the account name**, compared ASCII case-insensitively (`Alice` is fine for account `alice`). Before login, `NICK` is only remembered; it is checked at registration. A mismatch is `432 <nick> <nick> :Nickname must match your account name (<account>)` and the client must send `NICK` again. After login, `NICK` to anything else is the same `432`; a case-only change is allowed.
+- **One connection per account.** When an account logs in while an older connection of the same account still holds the nick (a browser reload, a dead socket not yet timed out), the older connection is disconnected: channel members see one `QUIT :Session replaced by a new connection`, and the old connection receives `ERROR` with that reason. The new connection then registers normally.
+
+### Persistent channels
+
+Channels are not destroyed when the last member leaves, and they survive a restart. The store keeps, per channel: the name, topic, `+n` / `+t` / `+i`, ban masks, the **member accounts**, the **operator accounts**, and the **invited accounts**. Connections are not stored; a client rejoins after it reconnects.
+
+| Event | Effect on the channel's accounts |
+|-------|----------------------------------|
+| `JOIN` creates the channel | Joiner's account is a member and an operator account. |
+| `JOIN` an existing channel | Account becomes a member; its invite, if any, is used up. It gets `+o` only if it is an operator account. Being first into an empty channel does **not** make it op. |
+| `PART`, or `KICK` of the account's connection | Account is no longer a member. Operator status is kept. |
+| `QUIT`, disconnect, replacement | Nothing. The account stays a member. |
+| `MODE #c +o nick` / `-o nick` | That nick's account is added to / removed from the operator accounts. |
+| `INVITE nick #c` | That account is recorded as invited. The nick may name a configured account that is offline; the inviter gets `341` and nobody receives an `INVITE` line. |
+| `TOPIC`, `MODE +n/+t/+i/+b` | Stored. |
+
+`+i` admits an account that is a member or has been invited (and opers, as before). So a member can rejoin an invite-only channel after a disconnect, but not after it parts.
+
+`LIST` omits a `+i` channel unless your account is a member or invited. `CHATHISTORY TARGETS` lists channels you are on **and** channels your account is a member of (so a reconnected client can see where it has history before rejoining), and never a `+i` channel your account may not see. Other `CHATHISTORY` subcommands still require you to be on the channel.
+
+Not available: kicking an account that is offline (`KICK` needs the nick online). Use `+b` or remove the account from the config.
+
+### Offline direct messages
+
+With `[event_log] enabled = true` as well, a `PRIVMSG` or `TAGMSG` to a nick that is a configured account but not connected is accepted: it is written to the event log with `target_account` set to that account, echoed to the sender if it has `echo-message`, and delivered to no one now. A sidecar serves it later (see [EVENT-LOG.md](EVENT-LOG.md)). `NOTICE` to an offline account is dropped silently, as before. A nick that is not a configured account is still `401`. Without the event log, an offline account is `401`.
+
+### Edits and deletes
+
+Two client tags (they need `message-tags`) express edits and deletes. The daemon only routes them; a sidecar enforces who may edit or delete what.
+
+| Action | Send | Daemon does |
+|--------|------|-------------|
+| Edit | `@+dsc/edit=<msgid> PRIVMSG <target> :<replacement text>` | Relays it like any `PRIVMSG` and logs it. A channel edit is **not** appended to channel history (`CHATHISTORY` and JOIN replay keep the original), so its `msgid` is a `dse-…` id when the event log is on, and absent when it is off. |
+| Delete | `@+dsc/delete=<msgid> TAGMSG <target>` | Relays and logs it like any `TAGMSG`. |
+
+With org mode off, `+dsc/edit` is an ordinary client tag and the message is stored in history like any other.
 
 ## WebSocket
 

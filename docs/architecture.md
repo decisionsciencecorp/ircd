@@ -1,6 +1,6 @@
 # Architecture
 
-dsc-ircd is one Tokio process. It accepts clients, runs one session task per connection, and keeps nick and channel membership in a single in-memory `Shared` state. Channel history, when enabled, is a local SQLite file. Nothing in this process speaks to another IRCd.
+dsc-ircd is one Tokio process. It accepts clients, runs one session task per connection, and keeps nick and channel membership in a single in-memory `Shared` state. Channel history, when enabled, is a local SQLite file. The sidecar event log, when enabled, is a local append-only NDJSON file. Nothing in this process speaks to another IRCd.
 
 ```text
 TCP / TLS / WebSocket accept
@@ -14,8 +14,11 @@ TCP / TLS / WebSocket accept
         ▼
    Shared (Mutex): nicks, channels, opers, accounts-in-use
         │
-        ▼
-   HistoryStore (spawn_blocking → sqlite)
+        ├──▶ HistoryStore (spawn_blocking → sqlite)
+        │
+        ├──▶ EventLog (bounded queue → writer thread → NDJSON, optional)
+        │
+        └──▶ OrgStore (channel snapshots → writer thread → sqlite, [org] only)
 ```
 
 ## Crates
@@ -23,7 +26,7 @@ TCP / TLS / WebSocket accept
 | Path | Responsibility |
 |------|----------------|
 | `crates/ircd-core` | `RawLine` parser, `Command` enum, ASCII casemap, tag split / escape / adapt. `forbid(unsafe_code)`. No I/O. |
-| `crates/ircd` | Config, admission, TLS, WebSocket, session, state, history. The `ircd` binary in `src/main.rs` is a thin CLI over this library. |
+| `crates/ircd` | Config, admission, TLS, WebSocket, session, state, history, event log, org mode (`org.rs`). The `ircd` binary in `src/main.rs` is a thin CLI over this library. |
 | `crates/ircc` | Smoke client. Not linked into the server. |
 | `fuzz/` | `cargo-fuzz` targets for the parser and tag adapter. Excluded from the workspace so `cargo fuzz` can own its own `[workspace]`. |
 
@@ -33,9 +36,9 @@ Session logic is split under `crates/ircd/src/session/`:
 |--------|------|
 | `mod.rs` | Connection loop and command dispatch |
 | `cap.rs` | `CAP` and `AUTHENTICATE` |
-| `register.rs` | `001`–`005` and MOTD |
+| `register.rs` | `001`–`005` and MOTD; the org-mode registration gate (SASL, nick = account, takeover) |
 | `chathistory.rs` | `CHATHISTORY` parsing and `BATCH` framing |
-| `message.rs` | Client-tag relay |
+| `message.rs` | Client-tag relay, `echo-message` recipient sets, and the event-log hooks for accepted messages and SASL-account channel membership |
 | `io.rs` | Line read, flood window, registration and idle deadlines |
 
 ## Identity
@@ -52,9 +55,9 @@ Each connection:
 2. Registers a bounded outbox (`OUTBOX_CAP` = 64).
 3. Reads lines and, in the same task, drains the outbox.
 
-Fanout is member-targeted. A channel message is `try_send` to each member's outbox except the sender. A full outbox drops that message for the slow client. The server does not stall the channel on one stuck socket, and it does not broadcast to clients who are not in the channel.
+Fanout is member-targeted. A channel message is `try_send` to each member's outbox except the sender; a sender with `echo-message` gets its copy through its own outbox the same way. A full outbox drops that message for the slow client. The server does not stall the channel on one stuck socket, and it does not broadcast to clients who are not in the channel.
 
-The global `Shared` mutex is not held across `.await` on client I/O. History queries run on `spawn_blocking` so SQLite does not sit on the runtime. Those two rules are covered by `gate_a_acceptance_e2e` (`a6_session_has_no_lock_across_await`) and by `lock_discipline`.
+The global `Shared` mutex is not held across `.await` on client I/O. History queries run on `spawn_blocking` so SQLite does not sit on the runtime. Org mode (`org.rs`) persists channels by handing a snapshot of the changed channel to one writer thread under the lock (a non-blocking channel send) and never touches the file from a session. Those two rules are covered by `gate_a_acceptance_e2e` (`a6_session_has_no_lock_across_await`) and by `lock_discipline`.
 
 ## Admission and deadlines
 
@@ -79,6 +82,14 @@ Dropping the connection removes the nick, channel membership, invites, and the a
 JOIN auto-replay and `CHATHISTORY` both read this store. They are documented in [protocol.md](protocol.md).
 
 The database file and its directory are forced private (`0600` / `0700`). A file that is already group- or world-accessible is refused.
+
+## Event log
+
+`EventLog` (`crates/ircd/src/event_log.rs`) is the optional sidecar feed at `[event_log] path`: one NDJSON line per accepted channel or nick `PRIVMSG`, `NOTICE`, and `TAGMSG`, with client tags and sender / recipient SASL accounts, plus `JOIN` / `PART` / `KICK` records for SASL accounts so a sidecar can authorize by account. Format and contract: [EVENT-LOG.md](EVENT-LOG.md). It is additional to `HistoryStore`, does not feed `CHATHISTORY`, and is off by default.
+
+The sender's session builds the record once, after the same checks as live fanout, and hands it to a bounded queue with `try_send`. A dedicated writer thread owns the file and does one `write` per record. No `Shared` lock is held across the write and no file I/O runs on a Tokio worker. A full queue or a failed write drops that record with a rate-limited warning; delivery never waits on the log.
+
+`main.rs` opens the log before binding any listener. The file is created `0600` in a `0700` directory and held under an exclusive `flock`. A loose mode, a non-regular file, or a held lock stops startup.
 
 ## TLS and WebSocket
 

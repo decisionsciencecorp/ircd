@@ -46,9 +46,11 @@ Fuzz needs nightly and `cargo-fuzz`. Drop `-- -runs=…` for a long run. The cor
 |------|----------------|
 | `crates/ircd-core` unit and doc tests | `RawLine`, numerics, tags, casemap |
 | `crates/ircd-core/tests/rawline_proptest.rs` | Arbitrary input must not panic; constructed lines round-trip |
-| `crates/ircd/src/**` unit tests | Config validation, history queries, CAP REQ, WebSocket policy |
+| `crates/ircd/src/**` unit tests | Config validation, history queries, CAP REQ, WebSocket policy, org store round-trip and org hook rules (`org.rs`) |
 | `crates/ircd/tests/protocol_*_e2e.rs` | Duplex end-to-end for commands and caps |
 | `crates/ircd/tests/gate_a_acceptance_e2e.rs` | The public-host acceptance pack |
+| `crates/ircd/tests/event_log_e2e.rs` | `[event_log]` NDJSON writer: records per command and target, msgid/time on the wire, `target_account` for DMs, `JOIN` / `PART` / `KICK` membership records (and none for QUIT, failed joins, or unauthenticated clients), relayed tag values matching the log, rejected messages not written, startup refusal on a loose file |
+| `crates/ircd/tests/org_mode_e2e.rs` | `echo-message` (channel and DM `PRIVMSG` / `NOTICE` / `TAGMSG`, same tags as recipients, none without the cap) and `[org]` mode: SASL required, nick bound to account, takeover of a stale connection, channels reloaded from the store into a new `Shared`, operator accounts, `+i` rejoin after disconnect, offline INVITE, LIST / CHATHISTORY TARGETS hiding, offline DMs logged with `target_account`, edits kept out of history |
 | `crates/ircd/benches/` | History and routing (`criterion`) |
 | `fuzz/fuzz_targets/` | `rawline_parse`, `tags_adapt` |
 | `tarpaulin.toml` | Default excludes and the 90% floor |
