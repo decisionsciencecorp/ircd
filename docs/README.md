@@ -12,6 +12,7 @@ Guides for running, operating, and extending dsc-ircd. Program source is AGPL-3.
 6. [Architecture](architecture.md) if you are changing the server.
 7. [Testing](TESTING.md) and [irctest](IRCTEST.md) before you send a change.
 8. [Acceptance matrix](PROTOCOL-MATRIX.md) when you need the pass/partial/missing scorecard.
+9. [Sidecars](SIDECARS.md) if you are turning on the event log or installing the org-chat sidecar.
 
 ## Map
 
@@ -24,6 +25,7 @@ Guides for running, operating, and extending dsc-ircd. Program source is AGPL-3.
 | [security.md](security.md) | Public-bind posture, secrets, limits |
 | [architecture.md](architecture.md) | Process shape: sessions, state, fanout, storage |
 | [EVENT-LOG.md](EVENT-LOG.md) | Sidecar event-log format and `[event_log]` writer |
+| [SIDECARS.md](SIDECARS.md) | How to run the daemon with or without a sidecar, and the sidecar list |
 | [client.md](client.md) | `ircc` smoke client |
 | [TESTING.md](TESTING.md) | Unit, e2e, coverage, fuzz, CI |
 | [AERYN-FARM.md](AERYN-FARM.md) | Compile and test on newdev-aeryn; do not cargo-build on a tight coordinator disk |

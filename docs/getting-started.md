@@ -137,3 +137,4 @@ RUST_LOG=ircd=debug cargo run -p ircd -- --config ./config.toml
 - Bind it only on localhost until [security.md](security.md) is done.
 - Command and mode behavior: [protocol.md](protocol.md).
 - Channel ops and network kills: [OPS-HANDBOOK.md](OPS-HANDBOOK.md).
+- Org chat beside the daemon: [SIDECARS.md](SIDECARS.md).

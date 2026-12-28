@@ -8,6 +8,8 @@ The feature model is [UnrealIRCd](https://www.unrealircd.org/). The IRCv3 shape 
 
 Version **0.1.0**. One process, one machine, no server-to-server linking. NickServ and ChanServ are not inside this binary. Put Atheme or Anope beside it when a network needs services.
 
+On the `org-chat` branch, org-chat extras also sit beside the daemon. They are sidecars that read a local event log. They are not plugins loaded into this process. How to run the daemon at each level, and how to install the one sidecar that exists today, is in [docs/SIDECARS.md](docs/SIDECARS.md).
+
 ## Documentation
 
 | Guide | Read it for |
@@ -23,6 +25,7 @@ Version **0.1.0**. One process, one machine, no server-to-server linking. NickSe
 | [irctest](docs/IRCTEST.md) | External conformance gate |
 | [Acceptance matrix](docs/PROTOCOL-MATRIX.md) | What is implemented, partial, or out of scope |
 | [Lab recipe](docs/LAB.md) | How to stand up a private lab |
+| [Sidecars](docs/SIDECARS.md) | Run the daemon alone, turn the event log on, and install the org-chat sidecar |
 | [Doc index](docs/README.md) | The same map, with a reading order |
 
 `config.example.toml` is a commented lab config. It is not a production config.

@@ -106,6 +106,8 @@ The file holds direct messages, which is why it is off by default. When `enabled
 
 There is no rotation, size cap, or reload. Stop the daemon before moving or truncating the file.
 
+How to run this daemon with a sidecar, and the list of sidecars, is in [SIDECARS.md](SIDECARS.md).
+
 ## `[org]`
 
 Opt-in org-chat mode for a closed group whose members all have `[[accounts]]` entries. The client-visible rules are in [protocol.md § Org mode](protocol.md#org-mode).

@@ -12,7 +12,7 @@ Extras for dsc-ircd (search, DM archive, reactions, notifications, bridges) run 
 - nick-to-nick `PRIVMSG`, all `NOTICE`, and all `TAGMSG` are delivered live and then forgotten;
 - client-only (`+`) tags are relayed live and never stored.
 
-The event log closes that gap. The daemon appends one line per accepted message to a local file. Sidecars tail it.
+The event log closes that gap. The daemon appends one line per accepted message to a local file. Sidecars tail it. Operator steps for turning the log on and installing the org-chat sidecar are in [SIDECARS.md](SIDECARS.md).
 
 A sidecar that serves stored messages back (history, DM archive) must also know **who may read what**. IRC nicks are not bound to accounts, so the log carries SASL account names for the sender (`account`), for the recipient of a direct message (`target_account`), and for channel membership changes (`JOIN` / `PART` / `KICK` records, [section 4.1](#41-membership-records)). The sidecar authorizes by account, never by nick.
 
