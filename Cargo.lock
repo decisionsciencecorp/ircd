@@ -627,6 +627,7 @@ dependencies = [
  "libc",
  "proptest",
  "rcgen",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

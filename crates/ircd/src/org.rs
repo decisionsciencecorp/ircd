@@ -13,7 +13,9 @@
 //! - `PRIVMSG` / `TAGMSG` to a configured but offline account is accepted and
 //!   written to the event log (when it is on) with `target_account` set;
 //! - a channel `PRIVMSG` tagged `+dsc/edit` is relayed and logged but not
-//!   appended to channel history.
+//!   appended to channel history;
+//! - with `session_secret_file` set, SASL PLAIN also accepts an HMAC session
+//!   ticket in place of the password ([`SessionKey`], [`ticket_login`]).
 //!
 //! Persistence keeps disk I/O off the session path: a hook clones one
 //! channel's snapshot under the `Shared` lock and hands it to a dedicated
@@ -32,10 +34,10 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, bail, Context, Result};
 use ircd_core::ascii_casefold;
 use rusqlite::{params, Connection};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::config::AccountSection;
-use crate::fs_perms::{ensure_private_dir, ensure_private_file};
+use crate::fs_perms::{ensure_private_dir, ensure_private_file, read_private_file};
 use crate::state::{ChannelState, ClientId, Shared};
 
 /// Client tag marking a channel or direct `PRIVMSG` as an edit of `<msgid>`.
@@ -550,6 +552,213 @@ pub fn claim_nick(g: &mut Shared, conn_id: ClientId, nick: &str, account: &str) 
     NickClaim::Claimed { evicted }
 }
 
+// ---------------------------------------------------------------------------
+// Session tickets (`[org] session_secret_file`; docs/protocol.md § Session
+// tickets). A sidecar holding the same secret mints
+//
+//     dsc-t1.<account>.<exp_unix>.<sig>
+//
+// with `sig` = lowercase hex HMAC-SHA256(secret, account || 0x00 || exp),
+// where `account` and `exp` are the exact bytes between the dots. When the
+// revocation nonce file exists, `|| 0x00 || nonce` is appended to the signed
+// message, so changing the nonce (and restarting) invalidates every ticket
+// issued before. The browser sends the ticket as the SASL PLAIN password.
+// ---------------------------------------------------------------------------
+
+/// Ticket format version tag (first dot-separated field).
+pub const TICKET_PREFIX: &str = "dsc-t1";
+/// Minimum `session_secret_file` length in bytes.
+pub const SESSION_SECRET_MIN_BYTES: usize = 32;
+/// Appended to the secret's file name to find the optional revocation nonce.
+pub const NONCE_SUFFIX: &str = ".nonce";
+const SIG_HEX_LEN: usize = 64;
+
+/// Why a ticket was refused (logged; the client only ever sees `904`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketError {
+    Malformed,
+    BadSignature,
+    Expired,
+}
+
+/// HMAC key loaded from `session_secret_file`, plus the optional nonce.
+pub struct SessionKey {
+    key: ring::hmac::Key,
+    nonce: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKey")
+            .field("key", &"<redacted>")
+            .field("nonce", &self.nonce.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// `<secret>.nonce`, next to the secret file.
+pub fn nonce_path(secret: &Path) -> PathBuf {
+    let mut name = secret.file_name().unwrap_or_default().to_os_string();
+    name.push(NONCE_SUFFIX);
+    secret.with_file_name(name)
+}
+
+impl SessionKey {
+    /// `secret` must be at least [`SESSION_SECRET_MIN_BYTES`]; `nonce`, when
+    /// given, must be non-empty.
+    pub fn new(secret: &[u8], nonce: Option<&[u8]>) -> Result<Self> {
+        if secret.len() < SESSION_SECRET_MIN_BYTES {
+            bail!(
+                "session secret is {} bytes; need at least {SESSION_SECRET_MIN_BYTES} random bytes",
+                secret.len()
+            );
+        }
+        if nonce.is_some_and(<[u8]>::is_empty) {
+            bail!("revocation nonce is empty");
+        }
+        Ok(Self {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret),
+            nonce: nonce.map(<[u8]>::to_vec),
+        })
+    }
+
+    /// Load the secret (exact file bytes) and, if `<secret>.nonce` exists,
+    /// the nonce (surrounding ASCII whitespace trimmed). Both files must be
+    /// `0600` regular files; any problem is an error, so startup refuses.
+    pub fn load(secret_path: &Path) -> Result<Self> {
+        let secret = read_private_file(secret_path)?;
+        let np = nonce_path(secret_path);
+        let nonce = match fs::symlink_metadata(&np) {
+            Ok(_) => {
+                let raw = read_private_file(&np)?;
+                let start = raw.iter().position(|b| !b.is_ascii_whitespace());
+                let end = raw.iter().rposition(|b| !b.is_ascii_whitespace());
+                let trimmed = match (start, end) {
+                    (Some(s), Some(e)) => raw[s..=e].to_vec(),
+                    _ => Vec::new(),
+                };
+                if trimmed.is_empty() {
+                    bail!("{} is empty", np.display());
+                }
+                Some(trimmed)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", np.display())),
+        };
+        Self::new(&secret, nonce.as_deref())
+            .with_context(|| format!("session secret {}", secret_path.display()))
+    }
+
+    pub fn has_nonce(&self) -> bool {
+        self.nonce.is_some()
+    }
+
+    fn message(&self, account: &str, exp: &str) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(account.len() + exp.len() + 2);
+        msg.extend_from_slice(account.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(exp.as_bytes());
+        if let Some(n) = &self.nonce {
+            msg.push(0);
+            msg.extend_from_slice(n);
+        }
+        msg
+    }
+
+    /// Mint a ticket (sidecar side; also used by tests).
+    pub fn sign(&self, account: &str, exp_unix: u64) -> String {
+        let exp = exp_unix.to_string();
+        let tag = ring::hmac::sign(&self.key, &self.message(account, &exp));
+        let mut sig = String::with_capacity(SIG_HEX_LEN);
+        for b in tag.as_ref() {
+            sig.push_str(&format!("{b:02x}"));
+        }
+        format!("{TICKET_PREFIX}.{account}.{exp}.{sig}")
+    }
+
+    /// Check a ticket at time `now_unix`; on success, the account it names
+    /// (as written in the ticket). Signature is compared in constant time
+    /// (`ring::hmac::verify`) and checked before expiry.
+    pub fn verify<'t>(&self, ticket: &'t str, now_unix: u64) -> Result<&'t str, TicketError> {
+        let (account, exp, sig) = parse_ticket(ticket).ok_or(TicketError::Malformed)?;
+        ring::hmac::verify(&self.key, &self.message(account, exp.0), &sig)
+            .map_err(|_| TicketError::BadSignature)?;
+        if exp.1 <= now_unix {
+            return Err(TicketError::Expired);
+        }
+        Ok(account)
+    }
+}
+
+/// Split `dsc-t1.<account>.<exp>.<sig>`. `exp` must be canonical decimal (no
+/// sign, no leading zeros) so one expiry has exactly one signed form; `sig`
+/// must be 64 hex digits.
+fn parse_ticket(ticket: &str) -> Option<(&str, (&str, u64), Vec<u8>)> {
+    let rest = ticket.strip_prefix(TICKET_PREFIX)?.strip_prefix('.')?;
+    let mut parts = rest.split('.');
+    let (account, exp, sig) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || account.is_empty() {
+        return None;
+    }
+    let canonical = !exp.is_empty()
+        && exp.bytes().all(|b| b.is_ascii_digit())
+        && (exp == "0" || !exp.starts_with('0'));
+    if !canonical {
+        return None;
+    }
+    let exp_n: u64 = exp.parse().ok()?;
+    Some((account, (exp, exp_n), decode_hex(sig)?))
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() != SIG_HEX_LEN {
+        return None;
+    }
+    let digits: Option<Vec<u8>> = s
+        .bytes()
+        .map(|c| (c as char).to_digit(16).map(|d| d as u8))
+        .collect();
+    Some(digits?.chunks(2).map(|p| (p[0] << 4) | p[1]).collect())
+}
+
+/// Seconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// SASL PLAIN ticket path: the configured account for `authcid` when
+/// `password` is a valid, unexpired ticket naming that same account. Callers
+/// pass `key` only when org mode is on and the secret loaded
+/// ([`crate::config::OrgSection::session_key`]).
+pub fn ticket_login<'a>(
+    key: &SessionKey,
+    accounts: &'a [AccountSection],
+    authcid: &str,
+    password: &str,
+    now_unix: u64,
+) -> Option<&'a AccountSection> {
+    if !password.starts_with(TICKET_PREFIX) {
+        return None;
+    }
+    let ticket_account = match key.verify(password, now_unix) {
+        Ok(a) => a,
+        Err(why) => {
+            info!(authcid = %authcid, reason = ?why, "SASL ticket refused");
+            return None;
+        }
+    };
+    if !ticket_account.eq_ignore_ascii_case(authcid) {
+        info!(authcid = %authcid, "SASL ticket refused: names another account");
+        return None;
+    }
+    accounts
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(ticket_account))
+}
+
 /// Disconnect `victim` now, under the caller's lock: channel peers get one
 /// `QUIT`, the victim gets `ERROR` (its session closes on it), and its nick,
 /// live memberships, and outbox are released. Account membership is kept.
@@ -909,6 +1118,168 @@ mod tests {
             claim_nick(&mut s, 4, "carol", "carol"),
             NickClaim::Claimed { evicted: None }
         );
+    }
+
+    const SECRET: &[u8] = b"test-only-secret-0123456789abcdefABCDEF";
+
+    fn key(nonce: Option<&[u8]>) -> SessionKey {
+        SessionKey::new(SECRET, nonce).unwrap()
+    }
+
+    #[test]
+    fn ticket_sign_verify_round_trip_and_format() {
+        let k = key(None);
+        let t = k.sign("alice", 2_000_000_000);
+        let parts: Vec<&str> = t.split('.').collect();
+        assert_eq!(parts[..3], ["dsc-t1", "alice", "2000000000"]);
+        assert_eq!(parts[3].len(), 64);
+        assert!(parts[3]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(k.verify(&t, 1_999_999_999), Ok("alice"));
+        // Expiry is exclusive: a ticket is dead at exp.
+        assert_eq!(k.verify(&t, 2_000_000_000), Err(TicketError::Expired));
+        assert_eq!(k.verify(&t, u64::MAX), Err(TicketError::Expired));
+        // Uppercase hex is the same MAC.
+        let upper = format!("dsc-t1.alice.2000000000.{}", parts[3].to_ascii_uppercase());
+        assert_eq!(k.verify(&upper, 0), Ok("alice"));
+        assert!(format!("{k:?}").contains("redacted"));
+        assert!(!format!("{k:?}").contains("test-only"));
+    }
+
+    #[test]
+    fn ticket_matches_reference_hmac_sha256() {
+        // Independent of `sign`: HMAC-SHA256(secret, "alice\0" "2000000000").
+        let mac = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET),
+            b"alice\x002000000000",
+        );
+        let hex: String = mac.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            key(None).sign("alice", 2_000_000_000),
+            format!("dsc-t1.alice.2000000000.{hex}")
+        );
+        // With a nonce: "alice\0" "2000000000" "\0" "epoch-2".
+        let mac = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET),
+            b"alice\x002000000000\x00epoch-2",
+        );
+        let hex: String = mac.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            key(Some(b"epoch-2")).sign("alice", 2_000_000_000),
+            format!("dsc-t1.alice.2000000000.{hex}")
+        );
+    }
+
+    #[test]
+    fn ticket_rejects_tampering_and_malformed_input() {
+        let k = key(None);
+        let t = k.sign("alice", 2_000_000_000);
+        let sig = t.rsplit('.').next().unwrap();
+        let mut flipped = t.clone();
+        let last = flipped.pop().unwrap();
+        flipped.push(if last == '0' { '1' } else { '0' });
+        assert_eq!(k.verify(&flipped, 0), Err(TicketError::BadSignature));
+        // Same sig, other account or later expiry.
+        for forged in [
+            format!("dsc-t1.bob.2000000000.{sig}"),
+            format!("dsc-t1.alice.2000000001.{sig}"),
+            format!("dsc-t1.Alice.2000000000.{sig}"),
+        ] {
+            assert_eq!(k.verify(&forged, 0), Err(TicketError::BadSignature), "{forged}");
+        }
+        // Another secret, or a nonce the ticket was not signed with.
+        let other = SessionKey::new(&[7u8; 32], None).unwrap();
+        assert_eq!(other.verify(&t, 0), Err(TicketError::BadSignature));
+        assert_eq!(
+            key(Some(b"epoch-2")).verify(&t, 0),
+            Err(TicketError::BadSignature)
+        );
+        let with_nonce = key(Some(b"epoch-2")).sign("alice", 2_000_000_000);
+        assert_eq!(k.verify(&with_nonce, 0), Err(TicketError::BadSignature));
+        assert_eq!(key(Some(b"epoch-2")).verify(&with_nonce, 0), Ok("alice"));
+
+        for bad in [
+            String::new(),
+            "dsc-t1".into(),
+            format!("dsc-t2.alice.2000000000.{sig}"),
+            format!("dsc-t1alice.2000000000.{sig}"),
+            format!("dsc-t1..2000000000.{sig}"),
+            format!("dsc-t1.alice..{sig}"),
+            format!("dsc-t1.alice.02000000000.{sig}"),
+            format!("dsc-t1.alice.+2000000000.{sig}"),
+            format!("dsc-t1.alice.-1.{sig}"),
+            format!("dsc-t1.alice.99999999999999999999.{sig}"),
+            format!("dsc-t1.alice.2000000000.{}", &sig[..63]),
+            format!("dsc-t1.alice.2000000000.{sig}0"),
+            format!("dsc-t1.alice.2000000000.{}g", &sig[..63]),
+            format!("dsc-t1.alice.2000000000.{sig}.x"),
+            format!("dsc-t1.a.b.2000000000.{sig}"),
+        ] {
+            assert_eq!(k.verify(&bad, 0), Err(TicketError::Malformed), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn session_key_requires_32_bytes_and_nonempty_nonce() {
+        assert!(SessionKey::new(&[1u8; 31], None).is_err());
+        assert!(SessionKey::new(&[1u8; 32], None).is_ok());
+        assert!(SessionKey::new(&[1u8; 32], Some(b"")).is_err());
+        assert!(SessionKey::new(&[1u8; 32], Some(b"n")).unwrap().has_nonce());
+    }
+
+    #[test]
+    fn ticket_login_needs_matching_configured_account() {
+        let k = key(None);
+        let accounts = vec![acct("Alice"), acct("bob")];
+        let t = k.sign("alice", 2_000_000_000);
+        let got = ticket_login(&k, &accounts, "ALICE", &t, 0).unwrap();
+        assert_eq!(got.name, "Alice", "canonical configured name");
+        assert!(ticket_login(&k, &accounts, "bob", &t, 0).is_none());
+        assert!(ticket_login(&k, &accounts, "alice", &t, 2_000_000_000).is_none());
+        assert!(ticket_login(&k, &accounts, "alice", "pw", 0).is_none());
+        let ghost = k.sign("ghost", 2_000_000_000);
+        assert!(ticket_login(&k, &accounts, "ghost", &ghost, 0).is_none());
+    }
+
+    #[test]
+    fn session_key_load_checks_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.key");
+        assert_eq!(nonce_path(&path), dir.path().join("session.key.nonce"));
+
+        assert!(SessionKey::load(&path).is_err(), "missing");
+        fs::write(&path, [9u8; 32]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = format!("{:#}", SessionKey::load(&path).unwrap_err());
+        assert!(err.contains("group/world"), "{err}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = SessionKey::load(&path).unwrap();
+        assert!(!loaded.has_nonce());
+        let reference = SessionKey::new(&[9u8; 32], None).unwrap();
+        let t = reference.sign("alice", 2_000_000_000);
+        assert_eq!(loaded.verify(&t, 0), Ok("alice"));
+
+        fs::write(&path, [9u8; 16]).unwrap();
+        let err = format!("{:#}", SessionKey::load(&path).unwrap_err());
+        assert!(err.contains("at least 32"), "{err}");
+        fs::write(&path, [9u8; 32]).unwrap();
+
+        let np = nonce_path(&path);
+        fs::write(&np, b"  epoch-2\n").unwrap();
+        fs::set_permissions(&np, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = format!("{:#}", SessionKey::load(&path).unwrap_err());
+        assert!(err.contains("group/world"), "{err}");
+        fs::set_permissions(&np, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = SessionKey::load(&path).unwrap();
+        assert!(loaded.has_nonce());
+        let reference = SessionKey::new(&[9u8; 32], Some(b"epoch-2")).unwrap();
+        let t = reference.sign("alice", 2_000_000_000);
+        assert_eq!(loaded.verify(&t, 0), Ok("alice"), "nonce is trimmed");
+
+        fs::write(&np, b" \n").unwrap();
+        let err = format!("{:#}", SessionKey::load(&path).unwrap_err());
+        assert!(err.contains("empty"), "{err}");
     }
 
     #[test]

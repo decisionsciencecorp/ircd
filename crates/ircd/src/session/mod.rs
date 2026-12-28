@@ -320,6 +320,7 @@ where
                     nick.as_deref(),
                     user.as_deref(),
                     &cfg.accounts,
+                    cfg.org.session_key(),
                     &enabled_caps,
                     &mut sasl_state,
                     &mut account,

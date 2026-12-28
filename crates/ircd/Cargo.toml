@@ -32,6 +32,8 @@ base64.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+# HMAC-SHA256 for org session tickets; already in the tree via rustls.
+ring = "0.17"
 
 [dev-dependencies]
 tempfile = "3"

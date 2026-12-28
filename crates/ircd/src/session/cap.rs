@@ -178,6 +178,8 @@ pub(crate) async fn handle_authenticate<W>(
     nick: Option<&str>,
     user: Option<&str>,
     accounts: &[crate::config::AccountSection],
+    // Session-ticket key ([`crate::config::OrgSection::session_key`]).
+    tickets: Option<&crate::org::SessionKey>,
     enabled_caps: &HashSet<String>,
     sasl_state: &mut SaslState,
     account: &mut Option<String>,
@@ -303,9 +305,24 @@ where
             }
             let authcid = String::from_utf8_lossy(parts[1]);
             let password = String::from_utf8_lossy(parts[2]);
-            let matched = accounts.iter().find(|a| {
-                a.name.eq_ignore_ascii_case(authcid.as_ref()) && a.password == password.as_ref()
-            });
+            let matched = accounts
+                .iter()
+                .find(|a| {
+                    a.name.eq_ignore_ascii_case(authcid.as_ref())
+                        && a.password == password.as_ref()
+                })
+                .or_else(|| {
+                    // Org mode with a loaded secret only (`None` otherwise).
+                    tickets.and_then(|key| {
+                        crate::org::ticket_login(
+                            key,
+                            accounts,
+                            &authcid,
+                            &password,
+                            crate::org::unix_now(),
+                        )
+                    })
+                });
             let Some(acc) = matched else {
                 writer
                     .write_all(
@@ -399,6 +416,7 @@ mod tests {
             Some("n"),
             Some("u"),
             &accounts,
+            None,
             &caps,
             &mut state,
             &mut account,
@@ -415,6 +433,7 @@ mod tests {
             Some("n"),
             Some("u"),
             &accounts,
+            None,
             &caps,
             &mut state,
             &mut account,
@@ -447,6 +466,7 @@ mod tests {
             Some("n"),
             Some("u"),
             &accounts,
+            None,
             &caps,
             &mut state,
             &mut account,
@@ -477,6 +497,7 @@ mod tests {
             Some("n"),
             Some("u"),
             &accounts,
+            None,
             &caps,
             &mut state,
             &mut account,
@@ -495,6 +516,7 @@ mod tests {
                 Some("n"),
                 Some("u"),
                 &accounts,
+                None,
                 &caps,
                 &mut state,
                 &mut account,

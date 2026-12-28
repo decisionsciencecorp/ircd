@@ -2,9 +2,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+
+use crate::org::SessionKey;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -309,6 +312,15 @@ pub struct OrgSection {
     /// SQLite file for persistent channels (created `0600`, parent `0700`).
     #[serde(default = "default_org_path")]
     pub path: PathBuf,
+    /// HMAC key for SASL session tickets (docs/protocol.md § Session tickets).
+    /// Must exist, be `0600`, and hold 32+ random bytes; an optional
+    /// `<file>.nonce` beside it (also `0600`) revokes older tickets. Unset: no
+    /// tickets. Read only when `enabled`.
+    #[serde(default)]
+    pub session_secret_file: Option<PathBuf>,
+    /// Key loaded from `session_secret_file` by [`Config::load_org_session_key`].
+    #[serde(skip)]
+    pub session_key: Option<Arc<SessionKey>>,
 }
 
 fn default_org_path() -> PathBuf {
@@ -320,7 +332,17 @@ impl Default for OrgSection {
         Self {
             enabled: false,
             path: default_org_path(),
+            session_secret_file: None,
+            session_key: None,
         }
+    }
+}
+
+impl OrgSection {
+    /// The ticket key SASL should accept: `Some` only with org mode on and a
+    /// loaded secret. Org off ignores tickets entirely.
+    pub fn session_key(&self) -> Option<&SessionKey> {
+        self.session_key.as_deref().filter(|_| self.enabled)
     }
 }
 
@@ -371,10 +393,28 @@ impl Config {
     pub fn load_file(path: &Path) -> Result<Self> {
         let text =
             fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parse config {}", path.display()))?;
+        cfg.load_org_session_key()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Load `[org] session_secret_file` (and its `.nonce`) into
+    /// `org.session_key`. With org mode off the file is not touched and any
+    /// loaded key is dropped. With it on, a set path that is missing, loose,
+    /// or short is an error, so startup refuses.
+    pub fn load_org_session_key(&mut self) -> Result<()> {
+        self.org.session_key = None;
+        if !self.org.enabled {
+            return Ok(());
+        }
+        if let Some(path) = &self.org.session_secret_file {
+            let key = SessionKey::load(path)
+                .with_context(|| format!("org.session_secret_file {}", path.display()))?;
+            self.org.session_key = Some(Arc::new(key));
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -405,6 +445,12 @@ impl Config {
         }
         if self.org.enabled {
             self.validate_org_accounts()?;
+            if self.org.session_secret_file.is_some() && self.org.session_key.is_none() {
+                bail!(
+                    "org.session_secret_file is set but not loaded \
+                     (call Config::load_org_session_key)"
+                );
+            }
         }
         Ok(())
     }
@@ -597,6 +643,85 @@ path = "/var/lib/ircd/org.sqlite3"
         let c = Config::load_file(f.path()).unwrap();
         assert!(c.org.enabled);
         assert_eq!(c.org.path, PathBuf::from("/var/lib/ircd/org.sqlite3"));
+    }
+
+    fn org_toml_with_secret(enabled: bool, secret: &Path) -> NamedTempFile {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "org.test"
+
+[[accounts]]
+name = "alice"
+password = "pw"
+
+[org]
+enabled = {enabled}
+path = "/unused/org.sqlite3"
+session_secret_file = {secret:?}
+"#
+        )
+        .unwrap();
+        f
+    }
+
+    #[test]
+    fn org_session_secret_file_gates_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("session.key");
+
+        // Default: unset, nothing loaded.
+        assert!(Config::default().org.session_secret_file.is_none());
+        assert!(Config::default().org.session_key().is_none());
+
+        // Missing file refuses startup.
+        let f = org_toml_with_secret(true, &secret);
+        let err = format!("{:#}", Config::load_file(f.path()).unwrap_err());
+        assert!(err.contains("session_secret_file"), "{err}");
+
+        // World/group-readable refuses startup.
+        fs::write(&secret, [5u8; 32]).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = format!("{:#}", Config::load_file(f.path()).unwrap_err());
+        assert!(err.contains("group/world"), "{err}");
+
+        // Too short refuses startup.
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&secret, [5u8; 31]).unwrap();
+        let err = format!("{:#}", Config::load_file(f.path()).unwrap_err());
+        assert!(err.contains("at least 32"), "{err}");
+
+        // 0600 and 32 bytes: loaded.
+        fs::write(&secret, [5u8; 32]).unwrap();
+        let c = Config::load_file(f.path()).unwrap();
+        assert_eq!(c.org.session_secret_file.as_deref(), Some(secret.as_path()));
+        assert!(c.org.session_key().is_some());
+        assert!(!format!("{c:?}").contains("[5, 5"), "key bytes not in Debug");
+
+        // Org off: the file is never read and tickets stay off.
+        fs::remove_file(&secret).unwrap();
+        let off = org_toml_with_secret(false, &secret);
+        let c = Config::load_file(off.path()).unwrap();
+        assert!(c.org.session_key.is_none());
+        assert!(c.org.session_key().is_none());
+    }
+
+    #[test]
+    fn org_session_key_must_be_loaded_before_validate() {
+        let mut c = Config::default();
+        c.org.enabled = true;
+        c.accounts = vec![account("alice")];
+        c.org.session_secret_file = Some(PathBuf::from("/nonexistent/session.key"));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("not loaded"), "{err}");
+        assert!(c.load_org_session_key().is_err());
+        // Off: path ignored.
+        c.org.enabled = false;
+        c.validate().unwrap();
+        c.load_org_session_key().unwrap();
     }
 
     fn account(name: &str) -> AccountSection {

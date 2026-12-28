@@ -1,6 +1,7 @@
 //! Secret / history path permissions (H-13).
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -47,6 +48,35 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
     perms.set_mode(0o700);
     fs::set_permissions(path, perms).with_context(|| format!("chmod 0700 {}", path.display()))?;
     Ok(())
+}
+
+/// Read an operator-provided secret. The file must already exist, be a
+/// regular file, and have no group/other permission bits (`0600` or
+/// stricter). Unlike [`ensure_private_file`], nothing is created or chmodded:
+/// a loose secret is refused, not repaired.
+pub fn read_private_file(path: &Path) -> Result<Vec<u8>> {
+    let check = |meta: &fs::Metadata| -> Result<()> {
+        if !meta.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if is_world_or_group_accessible(mode) {
+            bail!(
+                "{} is group/world-accessible (mode {:o}); must be 0600",
+                path.display(),
+                mode
+            );
+        }
+        Ok(())
+    };
+    // Stat before open (do not block on a FIFO), then again on the handle.
+    check(&fs::metadata(path).with_context(|| format!("stat {}", path.display()))?)?;
+    let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    check(&f.metadata().with_context(|| format!("stat {}", path.display()))?)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(buf)
 }
 
 /// Create a new private file (0600) for writing secrets.
@@ -105,6 +135,34 @@ mod tests {
         assert_eq!(mode, 0o600);
         let dmode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
         assert_eq!(dmode, 0o700);
+    }
+
+    #[test]
+    fn read_private_file_requires_existing_owner_only_regular_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.key");
+        let err = read_private_file(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("stat"), "{err:#}");
+        assert!(!path.exists(), "missing file is not created");
+
+        fs::write(&path, b"abc").unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o660] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let err = read_private_file(&path).unwrap_err().to_string();
+            assert!(err.contains("group/world"), "{mode:o}: {err}");
+            let now = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, mode, "loose file is not chmodded");
+        }
+        for mode in [0o600, 0o400] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(read_private_file(&path).unwrap(), b"abc");
+        }
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = read_private_file(&sub).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]

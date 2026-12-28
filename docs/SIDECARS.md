@@ -64,6 +64,50 @@ The event log is created `0600`, and its parent directory is set to `0700`. The 
 
 Org mode requires every `[[accounts]]` name to be a valid nick, and the signed-in nick must equal that account name. Offline direct messages are accepted only while the event log is enabled.
 
+## Session tickets
+
+A sidecar that signs a browser back in after a reload does not need to keep the password. Give the daemon and the sidecar one shared secret, and the sidecar mints short-lived tickets that the browser sends as its SASL PLAIN password. The full rules are in [protocol.md § Session tickets](protocol.md#session-tickets).
+
+On the daemon:
+
+```toml
+[org]
+enabled = true
+path = "/var/lib/dsc-ircd/data/org.sqlite3"
+session_secret_file = "/etc/dsc-ircd/session.key"
+```
+
+```bash
+(umask 077; head -c 32 /dev/urandom > /etc/dsc-ircd/session.key)
+```
+
+The file must be `0600`, hold at least 32 bytes, and exist before the daemon starts, or the daemon refuses to start. The sidecar reads the same file, so it runs as the same Unix user, as with the event log. Do not copy the key into a config file, a repository, or this documentation.
+
+A ticket is:
+
+```text
+dsc-t1.<account>.<exp_unix>.<sig>
+sig = hex(HMAC-SHA256(key = <secret file bytes>, msg = <account> 0x00 <exp_unix>))
+```
+
+Minting one in Python, for reference:
+
+```python
+import hashlib, hmac, time
+
+secret = open("/etc/dsc-ircd/session.key", "rb").read()   # exact bytes, no strip
+account = "alice"
+exp = str(int(time.time()) + 8 * 3600)
+msg = account.encode() + b"\0" + exp.encode()
+# If /etc/dsc-ircd/session.key.nonce exists: msg += b"\0" + nonce.strip()
+sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+ticket = f"dsc-t1.{account}.{exp}.{sig}"
+```
+
+The browser then sends `AUTHENTICATE PLAIN` with `\0alice\0<ticket>`, base64-encoded, and must still use `alice` as its nick. Only issue a ticket to someone the sidecar has already authenticated as that account.
+
+To revoke every outstanding ticket, write a new value to `session.key.nonce` (also `0600`) and restart the daemon. Afterwards the sidecar must include the new nonce when it signs. Passwords keep working throughout.
+
 ## Install the sidecar
 
 Clone [ircd-org](https://github.com/decisionsciencecorp/ircd-org) and follow that repository's guides:
@@ -95,4 +139,4 @@ The daemon does not serve those pages. Installing a sidecar does not change IRC 
 - Not a loaded module. Stop the sidecar and the daemon keeps running.
 - Not a writer into the daemon. A sidecar that wants to speak IRC does so as an ordinary client.
 - Not a reader of the daemon's SQLite history. Channel scrollback for IRC clients stays on `CHATHISTORY`.
-- Not a substitute for SASL. The sidecar authorizes by the account names in the event log.
+- Not a substitute for SASL. The sidecar authorizes by the account names in the event log. A session ticket is still a SASL login, checked by the daemon.

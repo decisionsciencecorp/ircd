@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use common::{base_cfg, read_until, with_client, with_three_clients, with_two_clients};
 use ircd::config::{AccountSection, Config};
 use ircd::event_log::EventLog;
 use ircd::history::HistoryStore;
-use ircd::org::OrgStore;
+use ircd::org::{nonce_path, unix_now, OrgStore, SessionKey};
 use ircd::state::Shared;
 use serde_json::Value;
 use tempfile::{tempdir, TempDir};
@@ -52,6 +53,17 @@ fn build_shared(
 }
 
 fn fixture(org: bool, history: bool, log: bool) -> Fixture {
+    fixture_with(org, history, log, |_, _| {})
+}
+
+/// [`fixture`] with a hook that may edit the config (given the temp dir)
+/// before it is validated.
+fn fixture_with(
+    org: bool,
+    history: bool,
+    log: bool,
+    tweak: impl FnOnce(&mut Config, &Path),
+) -> Fixture {
     let dir = tempdir().unwrap();
     let data = dir.path().join("data");
     let hist_path = data.join("history.sqlite3");
@@ -67,6 +79,7 @@ fn fixture(org: bool, history: bool, log: bool) -> Fixture {
             password: password.into(),
         });
     }
+    tweak(&mut cfg, dir.path());
     cfg.validate().unwrap();
     let cfg = Arc::new(cfg);
     let hist = history.then(|| Arc::new(HistoryStore::open(&hist_path, 100).unwrap()));
@@ -775,4 +788,251 @@ async fn edit_tag_is_ordinary_history_when_org_mode_is_off() {
     assert!(rows.iter().any(|h| h.text == "edited"), "{rows:?}");
     // Legacy channel lifetime: removed once empty.
     assert!(!fx.shared.lock().await.has_channel("#h"));
+}
+
+// --- session tickets ---------------------------------------------------------
+
+/// Test-only placeholder secret, written to a temp dir per test.
+const TICKET_SECRET: &[u8] = b"org-e2e-placeholder-secret-not-a-real-key";
+
+fn write_private(path: &Path, body: &[u8]) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Fixture whose `[org] session_secret_file` holds [`TICKET_SECRET`], plus a
+/// `.nonce` file when `nonce` is given. Loaded the way startup loads it.
+fn ticket_fixture(org: bool, nonce: Option<&str>) -> Fixture {
+    let nonce = nonce.map(str::to_string);
+    fixture_with(org, false, false, move |cfg, dir| {
+        let secret = dir.join("session.key");
+        write_private(&secret, TICKET_SECRET);
+        if let Some(n) = &nonce {
+            write_private(&nonce_path(&secret), format!("{n}\n").as_bytes());
+        }
+        cfg.org.session_secret_file = Some(secret);
+        cfg.load_org_session_key().unwrap();
+    })
+}
+
+/// Sidecar side: mint a ticket from the shared secret.
+fn mint(account: &str, exp: u64, nonce: Option<&str>) -> String {
+    SessionKey::new(TICKET_SECRET, nonce.map(str::as_bytes))
+        .unwrap()
+        .sign(account, exp)
+}
+
+/// Base64 SASL PLAIN payload `\0authcid\0password`.
+fn plain(authcid: &str, password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("\0{authcid}\0{password}"))
+}
+
+fn in_an_hour() -> u64 {
+    unix_now() + 3600
+}
+
+/// NICK/USER, `CAP REQ sasl`, one SASL PLAIN exchange; lines through `903`/`904`.
+async fn sasl_try(w: &mut Writer, r: &mut Reader, nick: &str, payload: &str) -> Vec<String> {
+    let reg = format!("CAP LS 302\r\nNICK {nick}\r\nUSER {nick} 0 * :{nick}\r\nCAP REQ :sasl\r\n");
+    w.write_all(reg.as_bytes()).await.unwrap();
+    let _ = read_until(r, |l| l.iter().any(|x| x.contains(" ACK "))).await;
+    w.write_all(b"AUTHENTICATE PLAIN\r\n").await.unwrap();
+    let _ = read_until(r, |l| l.iter().any(|x| x == "AUTHENTICATE +")).await;
+    w.write_all(format!("AUTHENTICATE {payload}\r\n").as_bytes())
+        .await
+        .unwrap();
+    read_until(r, |l| {
+        l.iter().any(|x| x.contains(" 903 ") || x.contains(" 904 "))
+    })
+    .await
+}
+
+/// `CAP END` after SASL; lines through `001` or `ERROR`.
+async fn finish(w: &mut Writer, r: &mut Reader) -> Vec<String> {
+    w.write_all(b"CAP END\r\n").await.unwrap();
+    read_until(r, |l| {
+        l.iter()
+            .any(|x| x.contains(" 001 ") || x.starts_with("ERROR "))
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_ticket_signs_in_and_password_still_works() {
+    let fx = ticket_fixture(true, None);
+    assert!(fx.cfg.org.session_key().is_some());
+
+    let ticket = mint("alice", in_an_hour(), None);
+    let (auth, welcome) = with_client(Arc::clone(&fx.shared), 61, move |mut w, mut r| async move {
+        let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
+        let welcome = finish(&mut w, &mut r).await;
+        quit(&mut w).await;
+        (auth, welcome)
+    })
+    .await;
+    assert!(
+        auth.iter().any(|l| l.contains("You are now logged in as alice")),
+        "{auth:?}"
+    );
+    assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
+    assert_eq!(count(&auth, " 904 "), 0, "{auth:?}");
+    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+
+    // The account password keeps working next to tickets.
+    let (auth, welcome) = with_client(Arc::clone(&fx.shared), 62, |mut w, mut r| async move {
+        let auth = sasl_try(&mut w, &mut r, "bob", BOB).await;
+        let welcome = finish(&mut w, &mut r).await;
+        quit(&mut w).await;
+        (auth, welcome)
+    })
+    .await;
+    assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
+    assert!(welcome.iter().any(|l| l.contains(" 001 bob ")), "{welcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_ticket_refused_when_forged_expired_or_misdirected() {
+    let fx = ticket_fixture(true, None);
+    let good = mint("alice", in_an_hour(), None);
+    let mut bad_sig = good.clone();
+    let last = bad_sig.pop().unwrap();
+    bad_sig.push(if last == '0' { '1' } else { '0' });
+    let expired = mint("alice", unix_now() - 1, None);
+    let other_key = SessionKey::new(&[0x42u8; 32], None)
+        .unwrap()
+        .sign("alice", in_an_hour());
+    let cases = [
+        (63, "alice", plain("alice", &bad_sig), "bad signature"),
+        (64, "alice", plain("alice", &expired), "expired"),
+        (65, "bob", plain("bob", &good), "ticket names another account"),
+        (66, "alice", plain("alice", &other_key), "signed with another secret"),
+        (
+            67,
+            "ghost",
+            plain("ghost", &mint("ghost", in_an_hour(), None)),
+            "unconfigured account",
+        ),
+    ];
+    for (port, nick, payload, why) in cases {
+        let (auth, end) = with_client(Arc::clone(&fx.shared), port, move |mut w, mut r| async move {
+            let auth = sasl_try(&mut w, &mut r, nick, &payload).await;
+            let end = finish(&mut w, &mut r).await;
+            (auth, end)
+        })
+        .await;
+        assert_eq!(count(&auth, " 904 "), 1, "{why}: {auth:?}");
+        assert_eq!(count(&auth, " 903 "), 0, "{why}: {auth:?}");
+        // Org mode still demands a login: the connection is refused.
+        let err = find(&end, "ERROR ");
+        assert!(err.contains("SASL authentication required"), "{why}: {err}");
+        assert_eq!(count(&end, " 001 "), 0, "{why}: {end:?}");
+    }
+    assert!(fx.shared.lock().await.nick_id("alice").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_ticket_login_still_binds_nick_to_account() {
+    let fx = ticket_fixture(true, None);
+    let ticket = mint("alice", in_an_hour(), None);
+    let (auth, refused, welcome) =
+        with_client(Arc::clone(&fx.shared), 68, move |mut w, mut r| async move {
+            let auth = sasl_try(&mut w, &mut r, "bob", &plain("alice", &ticket)).await;
+            w.write_all(b"CAP END\r\n").await.unwrap();
+            let refused = read_until(&mut r, |l| l.iter().any(|x| x.contains(" 432 "))).await;
+            w.write_all(b"NICK alice\r\n").await.unwrap();
+            let welcome =
+                read_until(&mut r, |l| l.iter().any(|x| x.contains(" 001 alice "))).await;
+            quit(&mut w).await;
+            (auth, refused, welcome)
+        })
+        .await;
+    assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
+    assert_eq!(count(&refused, " 001 "), 0, "{refused:?}");
+    assert!(
+        find(&refused, " 432 ").contains("account name (alice)"),
+        "{refused:?}"
+    );
+    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_ticket_ignored_when_org_mode_is_off() {
+    // Same secret file configured, org off: never loaded, tickets are just
+    // wrong passwords, and password SASL is unchanged.
+    let fx = ticket_fixture(false, None);
+    assert!(fx.cfg.org.session_key.is_none());
+    assert!(fx.cfg.org.session_key().is_none());
+    let ticket = mint("alice", in_an_hour(), None);
+    let auth = with_client(Arc::clone(&fx.shared), 71, move |mut w, mut r| async move {
+        let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
+        quit(&mut w).await;
+        auth
+    })
+    .await;
+    assert_eq!(count(&auth, " 904 "), 1, "{auth:?}");
+    assert_eq!(count(&auth, " 903 "), 0, "{auth:?}");
+
+    let auth = with_client(Arc::clone(&fx.shared), 72, |mut w, mut r| async move {
+        let auth = sasl_try(&mut w, &mut r, "alice", ALICE).await;
+        quit(&mut w).await;
+        auth
+    })
+    .await;
+    assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_nonce_invalidates_tickets_minted_without_it() {
+    let fx = ticket_fixture(true, Some("epoch-2"));
+    assert!(fx.cfg.org.session_key().unwrap().has_nonce());
+    let stale = mint("alice", in_an_hour(), None);
+    let stale_epoch = mint("alice", in_an_hour(), Some("epoch-1"));
+    let current = mint("alice", in_an_hour(), Some("epoch-2"));
+    for (port, ticket) in [(73, stale), (74, stale_epoch)] {
+        let auth = with_client(Arc::clone(&fx.shared), port, move |mut w, mut r| async move {
+            let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
+            let _ = finish(&mut w, &mut r).await;
+            auth
+        })
+        .await;
+        assert_eq!(count(&auth, " 904 "), 1, "{auth:?}");
+    }
+    let (auth, welcome) = with_client(Arc::clone(&fx.shared), 75, move |mut w, mut r| async move {
+        let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &current)).await;
+        let welcome = finish(&mut w, &mut r).await;
+        quit(&mut w).await;
+        (auth, welcome)
+    })
+    .await;
+    assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
+    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+}
+
+#[test]
+fn startup_refuses_missing_or_loose_session_secret() {
+    let dir = tempdir().unwrap();
+    let secret = dir.path().join("session.key");
+    let conf = dir.path().join("ircd.toml");
+    std::fs::write(
+        &conf,
+        format!(
+            "[server]\nname = \"t\"\n\n[[accounts]]\nname = \"alice\"\npassword = \"pw\"\n\n\
+             [org]\nenabled = true\npath = {:?}\nsession_secret_file = {secret:?}\n",
+            dir.path().join("org.sqlite3")
+        ),
+    )
+    .unwrap();
+    let err = |c: &Path| format!("{:#}", Config::load_file(c).unwrap_err());
+
+    assert!(err(&conf).contains("session_secret_file"), "missing");
+    write_private(&secret, TICKET_SECRET);
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(err(&conf).contains("group/world"), "world-readable");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Config::load_file(&conf).unwrap().org.session_key().is_some());
+
+    let nonce = nonce_path(&secret);
+    std::fs::write(&nonce, b"epoch-2\n").unwrap();
+    std::fs::set_permissions(&nonce, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(err(&conf).contains("group/world"), "loose nonce");
 }

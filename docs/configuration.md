@@ -116,12 +116,14 @@ Opt-in org-chat mode for a closed group whose members all have `[[accounts]]` en
 [org]
 enabled = false
 path = "./data/org.sqlite3"
+# session_secret_file = "/etc/dsc-ircd/session.key"   # optional; see below
 ```
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `enabled` | `false` | `true` requires SASL, binds each nick to its account, makes channels persistent, accepts DMs to offline accounts (with `[event_log]` on), and routes `+dsc/edit` messages outside history. |
 | `path` | `./data/org.sqlite3` | SQLite file for persistent channels. Created `0600` if missing. Parent directory is created or set to `0700`. |
+| `session_secret_file` | unset | HMAC-SHA256 key for SASL session tickets ([protocol.md § Session tickets](protocol.md#session-tickets)). Unset: SASL accepts only account passwords. |
 
 A missing section means `enabled = false`, and the server behaves exactly as it does without the section.
 
@@ -136,6 +138,28 @@ At startup the server opens the store and loads every channel into memory. If th
 The store holds, per channel: name, topic, `+n` / `+t` / `+i`, ban masks, member accounts, operator accounts, and invited accounts. Session code never writes the file itself: it queues a snapshot of the changed channel to one writer thread, so no lock is held across disk I/O. Stop the daemon before copying or editing the file.
 
 Offline direct messages are only accepted when `[event_log] enabled = true`, because the event log is the only place they go. Without it, a message to an offline account is `401` as before.
+
+### Session ticket secret
+
+`session_secret_file` lets a sidecar sign a browser back in without storing the account password. The daemon reads it only when `enabled = true`. With org mode off the key is ignored, the file is never opened, and tickets are refused like any wrong password.
+
+The file:
+
+- must already exist. The daemon never creates it;
+- must be a regular file with no group or other permission bits (`0600`; `0400` is also accepted). A looser file is refused, not chmodded;
+- must hold at least 32 random bytes. The key is the file's exact bytes, including any trailing newline, so the sidecar must read it the same way.
+
+Create one with:
+
+```bash
+(umask 077; head -c 32 /dev/urandom > /etc/dsc-ircd/session.key)
+```
+
+An optional **revocation nonce** file sits next to it, named after the secret with `.nonce` appended (`/etc/dsc-ircd/session.key.nonce`). It must also be `0600`. Surrounding whitespace is trimmed, and what remains must not be empty. When the file exists, the nonce is part of every ticket signature, so writing a new nonce and restarting the daemon invalidates every ticket signed before. The file is read only at startup.
+
+If `session_secret_file` is set and the secret is missing, group- or world-accessible, shorter than 32 bytes, or a nonce file exists but is loose or empty, the server **refuses to start**.
+
+Never commit either file, or paste a real key into a config example.
 
 ## `[[accounts]]`
 

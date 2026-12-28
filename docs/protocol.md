@@ -174,6 +174,8 @@ The client must `CAP REQ sasl` before `AUTHENTICATE`. Without the cap, the serve
 
 When `require_tls_for_auth` or `production` is set, `AUTHENTICATE` on a plaintext (or non-WSS) connection is refused.
 
+In [org mode](#org-mode) with `session_secret_file` set, the password may also be a [session ticket](#session-tickets).
+
 The account name is then visible to clients that enabled `account-tag`, and on `WHOIS` as `330`.
 
 ## CHATHISTORY
@@ -235,6 +237,31 @@ With `echo-message` enabled, every `PRIVMSG`, `NOTICE`, and `TAGMSG` you send th
 - **SASL is required.** Registration does not finish without a successful `AUTHENTICATE PLAIN`. A client that completes `NICK` / `USER` / `CAP END` without logging in receives `ERROR :Closing Link: <nick> (SASL authentication required: …)` and is disconnected. Send `CAP LS 302`, `CAP REQ :sasl …`, `AUTHENTICATE`, then `CAP END`.
 - **The nick is the account name**, compared ASCII case-insensitively (`Alice` is fine for account `alice`). Before login, `NICK` is only remembered; it is checked at registration. A mismatch is `432 <nick> <nick> :Nickname must match your account name (<account>)` and the client must send `NICK` again. After login, `NICK` to anything else is the same `432`; a case-only change is allowed.
 - **One connection per account.** When an account logs in while an older connection of the same account still holds the nick (a browser reload, a dead socket not yet timed out), the older connection is disconnected: channel members see one `QUIT :Session replaced by a new connection`, and the old connection receives `ERROR` with that reason. The new connection then registers normally.
+
+### Session tickets
+
+With `[org] session_secret_file` set ([configuration.md](configuration.md#session-ticket-secret)), SASL PLAIN accepts either the account password **or** a session ticket in the password field. A sidecar holding the same secret mints tickets, so a browser can sign back in without the password being stored anywhere but the daemon config. With org mode off, or the key unset, a ticket is just a wrong password (`904`).
+
+```text
+dsc-t1.<account>.<exp_unix>.<sig>
+```
+
+| Field | Rule |
+|-------|------|
+| `dsc-t1` | Format version. Anything else is not a ticket. |
+| `<account>` | Account name (a valid nick, so it never contains `.`). |
+| `<exp_unix>` | Expiry, Unix seconds, plain decimal with no sign and no leading zeros. The ticket is refused once the server clock reaches it. |
+| `<sig>` | 64 hex digits: HMAC-SHA256 keyed with the secret file's bytes, over `account || 0x00 || exp_unix`. Both are the exact ASCII bytes that appear in the ticket. If a revocation nonce file exists, the message is `account || 0x00 || exp_unix || 0x00 || nonce`. |
+
+The payload is ordinary PLAIN, for example `\0alice\0dsc-t1.alice.<exp_unix>.<sig>`, base64-encoded. The server:
+
+1. tries the account password first, exactly as without tickets;
+2. otherwise, if the password starts with `dsc-t1`, checks the signature with a constant-time compare, then the expiry;
+3. requires the ticket's account to equal the authentication identity (ASCII case-insensitive) and to be a configured `[[accounts]]` name.
+
+Every failure (malformed, bad signature, expired, another account) is the same `904`. The nick rules above still apply: after a ticket login the nick must be the account name.
+
+A ticket is a bearer credential until it expires. Keep lifetimes short, and send tickets only over TLS (`require_tls_for_auth`). To revoke all outstanding tickets at once, write a new nonce file and restart the daemon. There is no per-ticket revocation.
 
 ### Persistent channels
 
