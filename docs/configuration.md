@@ -93,7 +93,7 @@ A client that negotiates `draft/chathistory` does **not** get JOIN auto-replay. 
 
 ## `[event_log]`
 
-Local append-only NDJSON file for sidecars: one line per accepted `PRIVMSG`, `NOTICE`, and `TAGMSG`, channel and nick targets, with client `+` tags, plus `JOIN` / `PART` / `KICK` records for SASL-authenticated clients. Record format, msgid rules, and the sidecar contract are in [EVENT-LOG.md](EVENT-LOG.md).
+Local append-only NDJSON file for sidecars: one line per accepted `PRIVMSG`, `NOTICE`, and `TAGMSG`, channel and nick targets, with client `+` tags, plus `JOIN` / `PART` / `KICK` records for SASL-authenticated clients and, in org mode, `ARCHIVE` / `UNARCHIVE` records. Record format, msgid rules, and the sidecar contract are in [EVENT-LOG.md](EVENT-LOG.md).
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -121,7 +121,7 @@ path = "./data/org.sqlite3"
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `enabled` | `false` | `true` requires SASL, binds each nick to its account, makes channels persistent, accepts DMs to offline accounts (with `[event_log]` on), and routes `+dsc/edit` messages outside history. |
+| `enabled` | `false` | `true` requires SASL, binds each nick to its account, makes channels persistent, lets ops `KICK` offline member accounts and archive channels read-only (`+A`), accepts DMs to offline accounts (with `[event_log]` on), and routes `+dsc/edit` messages outside history. |
 | `path` | `./data/org.sqlite3` | SQLite file for persistent channels. Created `0600` if missing. Parent directory is created or set to `0700`. |
 | `session_secret_file` | unset | HMAC-SHA256 key for SASL session tickets ([protocol.md § Session tickets](protocol.md#session-tickets)). Unset: SASL accepts only account passwords. |
 
@@ -135,7 +135,9 @@ With `enabled = true`, config load fails unless:
 
 At startup the server opens the store and loads every channel into memory. If the file cannot be opened, or exists and is group- or world-accessible, the server **refuses to start**, the same policy as `[event_log]`.
 
-The store holds, per channel: name, topic, `+n` / `+t` / `+i`, ban masks, member accounts, operator accounts, and invited accounts. Session code never writes the file itself: it queues a snapshot of the changed channel to one writer thread, so no lock is held across disk I/O. Stop the daemon before copying or editing the file.
+The store holds, per channel: name, topic, `+n` / `+t` / `+i`, the archived flag (`+A`, column `org_channel.archived`), ban masks, member accounts, operator accounts, and invited accounts. A store written before `archived` existed gets the column (default not archived) the first time this version opens it. An older binary still opens the migrated file, but it does not know the flag: it serves the channel as writable and clears `archived` the next time it saves that channel. Session code never writes the file itself: it queues a snapshot of the changed channel to one writer thread, so no lock is held across disk I/O. Stop the daemon before copying or editing the file.
+
+Archiving and offline kick need no extra key: they are on whenever `enabled = true` ([protocol.md § Offline kick](protocol.md#offline-kick), [§ Archived channels](protocol.md#archived-channels)). With `enabled = false`, `+A` is an unknown mode, `005` keeps `CHANMODES=b,,,nti`, and `KICK` needs the nick online.
 
 Offline direct messages are only accepted when `[event_log] enabled = true`, because the event log is the only place they go. Without it, a message to an offline account is `401` as before.
 

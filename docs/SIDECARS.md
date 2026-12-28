@@ -12,7 +12,7 @@ This guide is for the `org-chat` branch. The public `main` branch of this reposi
 |-------|------------|--------------|
 | IRC only | Default config. `[event_log]` and `[org]` off | A normal IRCd. Any IRC client. No sidecar is required |
 | Event log | `[event_log] enabled = true` | The daemon writes the sidecar feed. The server still speaks ordinary IRC |
-| Org chat | Event log plus `[org] enabled = true`, SASL accounts, and a WSS listen | Persistent channels, nick bound to the account, offline DMs. A sidecar can authorize by account |
+| Org chat | Event log plus `[org] enabled = true`, SASL accounts, and a WSS listen | Persistent channels, nick bound to the account, offline DMs, offline kick, archived (read-only) channels. A sidecar can authorize by account |
 | Sidecar installed | Org chat, plus a sidecar process reading the log | History and extras the IRC wire does not store. Today there is one sidecar |
 | Web client | The sidecar's web client, on this host or on another host | Slack-like pages. The page is static. It talks to this daemon and to the sidecar |
 
@@ -63,6 +63,11 @@ password = "replace-me"
 The event log is created `0600`, and its parent directory is set to `0700`. The sidecar must run as the same Unix user as this daemon, or as root. Do not make the log group-readable so that a different user can open it. The daemon refuses to start if the file is group- or world-accessible.
 
 Org mode requires every `[[accounts]]` name to be a valid nick, and the signed-in nick must equal that account name. Offline direct messages are accepted only while the event log is enabled.
+
+Two org-mode channel controls show up in the log, and a sidecar should handle both:
+
+- **Offline kick.** An op can `KICK` a member account that is not connected. The log gets an ordinary `KICK` membership record (`account` is the kicked account, `target_account` is `null`), so the existing membership fold drops the account. Nothing new to parse.
+- **Archived channels.** `MODE #c +A` / `-A` write `ARCHIVE` / `UNARCHIVE` records ([EVENT-LOG.md § 4.2](EVENT-LOG.md#42-archive-records)). The daemon refuses new `PRIVMSG`, `NOTICE`, and `TAGMSG` to an archived channel (`404`), including edits, deletes, and reactions, so none reach the log. The sidecar should keep serving the channel's history and may show it as read-only. A sidecar that accepts writes through its own HTTP API (pins, saves, uploads) decides itself whether to refuse them for an archived channel. A sidecar that ignores unknown commands (rule 13) keeps working, but does not learn the channel is archived.
 
 ## Session tickets
 

@@ -7,9 +7,11 @@
 //!
 //! - registration requires a SASL login, and the nick must equal the account
 //!   name; a second connection of the same account replaces the first;
-//! - channels are persistent: name, topic, `+n` / `+t` / `+i`, bans, member
-//!   accounts, operator accounts, and invited accounts live in a SQLite file
-//!   and are loaded at startup;
+//! - channels are persistent: name, topic, `+n` / `+t` / `+i`, the archived
+//!   flag (`+A`, read-only), bans, member accounts, operator accounts, and
+//!   invited accounts live in a SQLite file and are loaded at startup;
+//! - a channel operator may `KICK` a member account that is offline
+//!   ([`offline_kick_account`]);
 //! - `PRIVMSG` / `TAGMSG` to a configured but offline account is accepted and
 //!   written to the event log (when it is on) with `target_account` set;
 //! - a channel `PRIVMSG` tagged `+dsc/edit` is relayed and logged but not
@@ -66,6 +68,8 @@ pub struct PersistedChannel {
     pub mode_n: bool,
     pub mode_t: bool,
     pub mode_i: bool,
+    /// `+A`: read-only. Column `org_channel.archived`.
+    pub archived: bool,
     pub bans: BTreeSet<String>,
     pub accounts: AccountSets,
 }
@@ -78,6 +82,7 @@ impl PersistedChannel {
             mode_n: ch.mode_n,
             mode_t: ch.mode_t,
             mode_i: ch.mode_i,
+            archived: ch.archived,
             bans: ch.bans.iter().cloned().collect(),
             accounts: ch.accounts.clone(),
         }
@@ -90,6 +95,7 @@ impl PersistedChannel {
             mode_n: self.mode_n,
             mode_t: self.mode_t,
             mode_i: self.mode_i,
+            archived: self.archived,
             bans: self.bans.into_iter().collect(),
             accounts: self.accounts,
             ..ChannelState::default()
@@ -112,7 +118,8 @@ CREATE TABLE IF NOT EXISTS org_channel (
     topic TEXT,
     mode_n INTEGER NOT NULL,
     mode_t INTEGER NOT NULL,
-    mode_i INTEGER NOT NULL
+    mode_i INTEGER NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS org_channel_account (
     channel TEXT NOT NULL,
@@ -125,6 +132,20 @@ CREATE TABLE IF NOT EXISTS org_channel_ban (
     mask TEXT NOT NULL,
     PRIMARY KEY (channel, mask)
 );";
+
+/// Add `org_channel.archived` to a store created before it existed. SQLite has
+/// no `ADD COLUMN IF NOT EXISTS`, so look first.
+fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    let has_archived = db
+        .prepare("SELECT 1 FROM pragma_table_info('org_channel') WHERE name = 'archived'")?
+        .exists([])?;
+    if !has_archived {
+        db.execute_batch(
+            "ALTER TABLE org_channel ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
 
 const ROLE_MEMBER: &str = "member";
 const ROLE_OP: &str = "op";
@@ -166,6 +187,7 @@ impl OrgStore {
         let db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         db.execute_batch(SCHEMA)
             .with_context(|| format!("org schema {}", path.display()))?;
+        migrate(&db).with_context(|| format!("org schema migrate {}", path.display()))?;
         let (tx, rx) = channel();
         let thread = std::thread::Builder::new()
             .name("ircd-org-store".into())
@@ -241,9 +263,9 @@ fn writer_loop(mut db: Connection, rx: Receiver<Op>) {
 fn save_channel(db: &mut Connection, ch: &PersistedChannel) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT OR REPLACE INTO org_channel (name, topic, mode_n, mode_t, mode_i)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![ch.name, ch.topic, ch.mode_n, ch.mode_t, ch.mode_i],
+        "INSERT OR REPLACE INTO org_channel (name, topic, mode_n, mode_t, mode_i, archived)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![ch.name, ch.topic, ch.mode_n, ch.mode_t, ch.mode_i, ch.archived],
     )?;
     tx.execute(
         "DELETE FROM org_channel_account WHERE channel = ?1",
@@ -278,7 +300,8 @@ fn save_channel(db: &mut Connection, ch: &PersistedChannel) -> rusqlite::Result<
 fn load_channels(db: &Connection) -> rusqlite::Result<Vec<PersistedChannel>> {
     let mut out: BTreeMap<String, PersistedChannel> = BTreeMap::new();
     {
-        let mut stmt = db.prepare("SELECT name, topic, mode_n, mode_t, mode_i FROM org_channel")?;
+        let mut stmt =
+            db.prepare("SELECT name, topic, mode_n, mode_t, mode_i, archived FROM org_channel")?;
         let rows = stmt.query_map([], |r| {
             Ok(PersistedChannel {
                 name: r.get(0)?,
@@ -286,6 +309,7 @@ fn load_channels(db: &Connection) -> rusqlite::Result<Vec<PersistedChannel>> {
                 mode_n: r.get(2)?,
                 mode_t: r.get(3)?,
                 mode_i: r.get(4)?,
+                archived: r.get(5)?,
                 ..PersistedChannel::default()
             })
         })?;
@@ -385,6 +409,39 @@ pub fn on_leave(ch: &mut ChannelState, account: Option<&str>) {
     if let Some(a) = account {
         ch.accounts.members.remove(a);
     }
+}
+
+/// `KICK #c <account>` in org mode when no connection holds that nick: the
+/// canonical configured account to kick, if it is a member account of `ch`.
+/// `None` (org off, unknown account, not a member) keeps the `441` reply.
+/// Call only after the live-nick lookup failed.
+pub fn offline_kick_account(
+    enabled: bool,
+    ch: &ChannelState,
+    accounts: &[AccountSection],
+    target: &str,
+) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    configured_account(accounts, target)
+        .filter(|a| ch.accounts.members.contains(*a))
+        .map(str::to_string)
+}
+
+/// Offline KICK: the account stops being a member and loses its operator
+/// account, so a later JOIN (if `+i` allows it) is not opped. Returns whether
+/// it was a member.
+pub fn on_offline_kick(ch: &mut ChannelState, account: &str) -> bool {
+    ch.accounts.ops.remove(account);
+    ch.accounts.invites.remove(account);
+    ch.accounts.members.remove(account)
+}
+
+/// Whether a `PRIVMSG` / `NOTICE` / `TAGMSG` to `ch` must be refused with
+/// `404` because the channel is archived (`+A`). Never true with org off.
+pub fn send_blocked(ch: &ChannelState) -> bool {
+    ch.archived
 }
 
 /// `MODE +o` / `-o` on a connection: mirror it onto the operator accounts.
@@ -813,6 +870,7 @@ mod tests {
             mode_n: true,
             mode_t: false,
             mode_i: true,
+            archived: true,
             ..PersistedChannel::default()
         };
         ch.bans.insert("spam!*@*".into());
@@ -882,7 +940,8 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
-                "INSERT INTO org_channel VALUES ('#a', NULL, 1, 1, 0);
+                "INSERT INTO org_channel (name, topic, mode_n, mode_t, mode_i)
+                     VALUES ('#a', NULL, 1, 1, 0);
                  INSERT INTO org_channel_account VALUES ('#a', 'alice', 'weird');
                  INSERT INTO org_channel_account VALUES ('#gone', 'alice', 'member');
                  INSERT INTO org_channel_ban VALUES ('#gone', 'x');",
@@ -895,6 +954,68 @@ mod tests {
         assert_eq!(got[0].name, "#a");
         assert_eq!(got[0].accounts, AccountSets::default());
         assert!(got[0].bans.is_empty());
+        assert!(!got[0].archived, "column default");
+    }
+
+    #[test]
+    fn open_adds_archived_column_to_older_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("org.sqlite3");
+        {
+            // Schema as shipped before `archived` existed.
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE org_channel (
+                     name TEXT PRIMARY KEY, topic TEXT,
+                     mode_n INTEGER NOT NULL, mode_t INTEGER NOT NULL, mode_i INTEGER NOT NULL);
+                 INSERT INTO org_channel VALUES ('#old', 'kept', 1, 0, 1);",
+            )
+            .unwrap();
+        }
+        let store = OrgStore::open(&path).unwrap();
+        let got = store.load().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].topic.as_deref(), Some("kept"));
+        assert!(got[0].mode_i && !got[0].archived);
+        let mut ch = got[0].clone();
+        ch.archived = true;
+        store.save(ch.clone());
+        drop(store);
+        // Reopening a migrated store is a no-op and keeps the flag.
+        let store = OrgStore::open(&path).unwrap();
+        assert_eq!(store.load().unwrap(), vec![ch]);
+    }
+
+    #[test]
+    fn offline_kick_rules() {
+        let accounts = vec![acct("alice"), acct("bob"), acct("carol")];
+        let mut ch = ChannelState::default();
+        ch.accounts.members.insert("bob".into());
+        ch.accounts.ops.insert("bob".into());
+        assert_eq!(
+            offline_kick_account(true, &ch, &accounts, "BOB").as_deref(),
+            Some("bob"),
+            "canonical spelling"
+        );
+        assert_eq!(offline_kick_account(false, &ch, &accounts, "bob"), None);
+        assert_eq!(offline_kick_account(true, &ch, &accounts, "carol"), None);
+        assert_eq!(offline_kick_account(true, &ch, &accounts, "ghost"), None);
+
+        assert!(on_offline_kick(&mut ch, "bob"));
+        assert!(!ch.accounts.members.contains("bob"));
+        assert!(!ch.accounts.ops.contains("bob"), "op account removed");
+        assert!(!on_offline_kick(&mut ch, "bob"), "already gone");
+
+        assert!(!send_blocked(&ch));
+        ch.archived = true;
+        assert!(send_blocked(&ch));
+        assert_eq!(ch.mode_chars(), "+ntA");
     }
 
     #[test]
@@ -914,6 +1035,7 @@ mod tests {
         ch.ops.insert(7);
         ch.topic = Some("t".into());
         ch.mode_i = true;
+        ch.archived = true;
         ch.bans.insert("m".into());
         ch.accounts.members.insert("alice".into());
         let snap = PersistedChannel::from_state("#c", &ch);
@@ -922,7 +1044,7 @@ mod tests {
         assert!(back.members.is_empty(), "connections are not persisted");
         assert!(back.ops.is_empty());
         assert_eq!(back.topic.as_deref(), Some("t"));
-        assert!(back.mode_n && back.mode_t && back.mode_i);
+        assert!(back.mode_n && back.mode_t && back.mode_i && back.archived);
         assert!(back.bans.contains("m"));
         assert_eq!(PersistedChannel::from_state("#c", &back), snap);
     }

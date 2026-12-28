@@ -1,6 +1,7 @@
 //! IRCv3 `echo-message` (always available) and opt-in `[org]` mode:
 //! SASL-only registration, nick bound to account, persistent channels with
-//! account membership, offline DMs, and `+dsc/edit` routing.
+//! account membership, offline kick, archived (`+A`) channels, offline DMs,
+//! and `+dsc/edit` routing.
 //! See docs/protocol.md § Org mode and docs/EVENT-LOG.md.
 
 mod common;
@@ -633,6 +634,298 @@ async fn list_and_chathistory_targets_hide_invite_only_channels() {
     .await;
     assert_eq!(count(&alice, "CHATHISTORY TARGETS #secret"), 1, "{alice:?}");
     assert_eq!(count(&alice, "CHATHISTORY TARGETS #public"), 1, "{alice:?}");
+}
+
+// --- offline kick ------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_kick_removes_member_account_and_op() {
+    let fx = fixture(true, false, true);
+    // alice creates #lab (operator account) and ops bob; both disconnect.
+    with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            login(&mut w1, &mut r1, "alice", ALICE, "").await;
+            let _ = join(&mut w1, &mut r1, "#lab").await;
+            login(&mut w2, &mut r2, "bob", BOB, "").await;
+            let _ = join(&mut w2, &mut r2, "#lab").await;
+            w1.write_all(b"MODE #lab +o bob\r\n").await.unwrap();
+            let _ = sync(&mut w1, &mut r1, "opped").await;
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+        },
+    )
+    .await;
+    {
+        let g = fx.shared.lock().await;
+        let lab = g.channel("#lab").unwrap();
+        assert_eq!(lab.accounts.members, set(&["alice", "bob"]));
+        assert_eq!(lab.accounts.ops, set(&["alice", "bob"]));
+    }
+
+    let (alice, carol) = with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            login(&mut w1, &mut r1, "alice", ALICE, "").await;
+            let _ = join(&mut w1, &mut r1, "#lab").await;
+            login(&mut w2, &mut r2, "carol", CAROL, "").await;
+            let _ = join(&mut w2, &mut r2, "#lab").await;
+            // carol is not an operator: offline member → 482, unknown → 441.
+            w2.write_all(b"KICK #lab bob\r\nKICK #lab ghost\r\n")
+                .await
+                .unwrap();
+            let mut carol = sync(&mut w2, &mut r2, "carol-kick").await;
+            w1.write_all(
+                b"KICK #lab ghost\r\nKICK #lab Bob :cleanup\r\nKICK #lab bob :again\r\n",
+            )
+            .await
+            .unwrap();
+            let alice = sync(&mut w1, &mut r1, "alice-kick").await;
+            carol.extend(read_until(&mut r2, |l| l.iter().any(|x| x.contains(" KICK "))).await);
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+            (alice, carol)
+        },
+    )
+    .await;
+    assert!(
+        carol.iter().any(|l| l.contains(" 482 carol #lab ")),
+        "{carol:?}"
+    );
+    assert!(
+        carol.iter().any(|l| l.contains(" 441 carol ghost #lab ")),
+        "{carol:?}"
+    );
+    assert!(
+        alice.iter().any(|l| l.contains(" 441 alice ghost #lab ")),
+        "{alice:?}"
+    );
+    // Target on the wire is the canonical account name.
+    let kick = find(&alice, " KICK #lab bob :cleanup");
+    assert!(kick.starts_with(":alice!alice@dsc.local "), "{kick}");
+    assert_eq!(count(&alice, " KICK "), 1, "{alice:?}");
+    assert!(
+        alice.iter().any(|l| l.contains(" 441 alice bob #lab ")),
+        "second kick: no longer a member: {alice:?}"
+    );
+    assert_eq!(
+        find(&carol, " KICK "),
+        kick,
+        "channel members see the same line"
+    );
+
+    {
+        let g = fx.shared.lock().await;
+        let lab = g.channel("#lab").unwrap();
+        assert_eq!(lab.accounts.members, set(&["alice", "carol"]));
+        assert_eq!(lab.accounts.ops, set(&["alice"]), "op account removed");
+        assert!(lab.bans.is_empty(), "kick does not ban");
+    }
+    let persisted = fx.org.as_ref().unwrap().load().unwrap();
+    let lab = persisted.iter().find(|c| c.name == "#lab").unwrap();
+    assert_eq!(lab.accounts.members, set(&["alice", "carol"]));
+    assert_eq!(lab.accounts.ops, set(&["alice"]));
+
+    // JOIN alice, JOIN bob, JOIN alice, JOIN carol (repeats), KICK bob.
+    let recs = wait_records(&fx.log_path, 5).await;
+    let kicks: Vec<&Value> = recs.iter().filter(|r| r["command"] == "KICK").collect();
+    assert_eq!(kicks.len(), 1, "{recs:?}");
+    let rec = kicks[0];
+    assert_eq!(rec["account"], "bob", "kicked account: {rec}");
+    assert!(rec["target_account"].is_null(), "{rec}");
+    assert_eq!(rec["target"], "#lab");
+    assert!(
+        rec["prefix"].as_str().unwrap().starts_with("alice!"),
+        "{rec}"
+    );
+
+    // bob may rejoin the open channel, but is no longer opped.
+    let names = with_client(Arc::clone(&fx.shared), 81, |mut w, mut r| async move {
+        login(&mut w, &mut r, "bob", BOB, "").await;
+        let names = join(&mut w, &mut r, "#lab").await;
+        quit(&mut w).await;
+        names
+    })
+    .await;
+    let line = find(&names, " 353 ");
+    assert!(!line.contains("@bob"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_kick_is_441_when_org_mode_is_off() {
+    let fx = fixture(false, false, true);
+    let alice = with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            login(&mut w1, &mut r1, "alice", ALICE, "").await;
+            let _ = join(&mut w1, &mut r1, "#lab").await;
+            login(&mut w2, &mut r2, "bob", BOB, "").await;
+            let _ = join(&mut w2, &mut r2, "#lab").await;
+            quit(&mut w2).await;
+            let _ = read_until(&mut r1, |l| l.iter().any(|x| x.contains(" QUIT "))).await;
+            w1.write_all(b"KICK #lab bob\r\nKICK #lab carol\r\n")
+                .await
+                .unwrap();
+            let lines = sync(&mut w1, &mut r1, "kick").await;
+            quit(&mut w1).await;
+            lines
+        },
+    )
+    .await;
+    assert_eq!(count(&alice, " 441 alice "), 2, "{alice:?}");
+    assert_eq!(count(&alice, " KICK "), 0, "{alice:?}");
+    let recs = wait_records(&fx.log_path, 2).await;
+    assert!(
+        recs.iter().all(|r| r["command"] != "KICK"),
+        "no KICK record: {recs:?}"
+    );
+}
+
+// --- archived (read-only) channels -------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_blocks_sends_keeps_history_and_persists() {
+    let fx = fixture(true, true, true);
+    let (alice, bob) = with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            login(&mut w1, &mut r1, "alice", ALICE, "message-tags").await;
+            let mut alice = sync(&mut w1, &mut r1, "welcome").await;
+            let _ = join(&mut w1, &mut r1, "#lab").await;
+            w1.write_all(b"PRIVMSG #lab :before\r\n").await.unwrap();
+            // bob is a raw client: no message-tags, no echo.
+            login(&mut w2, &mut r2, "bob", BOB, "").await;
+            let _ = join(&mut w2, &mut r2, "#lab").await;
+            w1.write_all(b"MODE #lab +A\r\nMODE #lab\r\n").await.unwrap();
+            alice.extend(read_until(&mut r1, |l| l.iter().any(|x| x.contains(" 324 "))).await);
+            let mut bob =
+                read_until(&mut r2, |l| l.iter().any(|x| x.contains("MODE #lab +A"))).await;
+            w2.write_all(b"PRIVMSG #lab :blocked1\r\nNOTICE #lab :blocked2\r\n")
+                .await
+                .unwrap();
+            bob.extend(sync(&mut w2, &mut r2, "b1").await);
+            // Operators are read-only too; TAGMSG (edits, deletes, reactions) is refused.
+            w1.write_all(
+                b"@+draft/react=x TAGMSG #lab\r\nPRIVMSG #lab :blocked3\r\nCHATHISTORY LATEST #lab * 10\r\n",
+            )
+            .await
+            .unwrap();
+            alice.extend(sync(&mut w1, &mut r1, "a1").await);
+            bob.extend(sync(&mut w2, &mut r2, "b2").await);
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+            (alice, bob)
+        },
+    )
+    .await;
+    let chanmodes = find(&alice, "CHANMODES=");
+    assert!(chanmodes.contains("CHANMODES=b,,,ntiA "), "{chanmodes}");
+    assert!(
+        alice.iter().any(|l| l.ends_with(" 324 alice #lab :+ntA")),
+        "{alice:?}"
+    );
+    assert_eq!(count(&bob, " 404 bob #lab "), 2, "PRIVMSG + NOTICE: {bob:?}");
+    assert_eq!(count(&alice, " 404 alice #lab "), 2, "TAGMSG + PRIVMSG: {alice:?}");
+    assert_eq!(count(&alice, "blocked"), 0, "{alice:?}");
+    assert_eq!(count(&bob, "blocked3"), 0, "{bob:?}");
+    assert_eq!(count(&bob, "TAGMSG"), 0, "{bob:?}");
+    assert!(
+        alice.iter().any(|l| l.contains("PRIVMSG #lab :before")),
+        "CHATHISTORY still readable: {alice:?}"
+    );
+    let rows = fx.hist.as_ref().unwrap().latest("#lab", 10).unwrap();
+    let texts: Vec<&str> = rows.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(texts, ["before"]);
+    // JOIN, PRIVMSG before, JOIN, ARCHIVE: no records for refused sends.
+    let recs = wait_records(&fx.log_path, 4).await;
+    assert!(
+        recs.iter().all(|r| !r["text"].as_str().unwrap().contains("blocked")),
+        "{recs:?}"
+    );
+    let archive = recs
+        .iter()
+        .find(|r| r["command"] == "ARCHIVE")
+        .unwrap_or_else(|| panic!("{recs:?}"));
+    assert_eq!(archive["account"], "alice");
+    assert_eq!(archive["target"], "#lab");
+    assert!(archive["target_account"].is_null());
+
+    // Restart: the flag is persisted.
+    let store = fx.org.clone().unwrap();
+    assert!(store.load().unwrap().iter().any(|c| c.name == "#lab" && c.archived));
+    let shared2 = build_shared(&fx.cfg, fx.hist.clone(), None, Some(Arc::clone(&store)));
+    assert!(shared2.lock().await.channel("#lab").unwrap().archived);
+    let (alice, bob) = with_two_clients(
+        Arc::clone(&shared2),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            login(&mut w1, &mut r1, "alice", ALICE, "").await;
+            let _ = join(&mut w1, &mut r1, "#lab").await;
+            login(&mut w2, &mut r2, "bob", BOB, "").await;
+            let _ = join(&mut w2, &mut r2, "#lab").await;
+            w2.write_all(b"PRIVMSG #lab :still blocked\r\n").await.unwrap();
+            let mut bob = sync(&mut w2, &mut r2, "b3").await;
+            // Non-operator cannot unarchive.
+            w2.write_all(b"MODE #lab -A\r\n").await.unwrap();
+            bob.extend(sync(&mut w2, &mut r2, "not-op").await);
+            w1.write_all(b"MODE #lab -A\r\nMODE #lab\r\n").await.unwrap();
+            let mut alice =
+                read_until(&mut r1, |l| l.iter().any(|x| x.contains(" 324 "))).await;
+            bob.extend(read_until(&mut r2, |l| l.iter().any(|x| x.contains("MODE #lab -A"))).await);
+            w2.write_all(b"PRIVMSG #lab :after\r\n").await.unwrap();
+            bob.extend(sync(&mut w2, &mut r2, "sent").await);
+            alice.extend(read_until(&mut r1, |l| l.iter().any(|x| x.contains(":after"))).await);
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+            (alice, bob)
+        },
+    )
+    .await;
+    assert_eq!(count(&bob, " 404 bob #lab "), 1, "{bob:?}");
+    assert!(bob.iter().any(|l| l.contains(" 482 bob #lab ")), "{bob:?}");
+    assert!(
+        alice.iter().any(|l| l.ends_with(" 324 alice #lab :+nt")),
+        "{alice:?}"
+    );
+    assert_eq!(count(&alice, "still blocked"), 0, "{alice:?}");
+    assert!(
+        alice.iter().any(|l| l.contains("PRIVMSG #lab :after")),
+        "unarchive restores sending: {alice:?}"
+    );
+    assert!(!store.load().unwrap().iter().any(|c| c.archived));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_mode_is_unknown_when_org_mode_is_off() {
+    let fx = fixture(false, false, false);
+    let (a, b) = with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            w1.write_all(b"NICK a\r\nUSER a 0 * :A\r\n").await.unwrap();
+            let mut a = read_until(&mut r1, |l| l.iter().any(|x| x.contains("CHANMODES="))).await;
+            let _ = join(&mut w1, &mut r1, "#lab").await;
+            w2.write_all(b"NICK b\r\nUSER b 0 * :B\r\n").await.unwrap();
+            let _ = join(&mut w2, &mut r2, "#lab").await;
+            w1.write_all(b"MODE #lab +A\r\nMODE #lab\r\nPRIVMSG #lab :open\r\n")
+                .await
+                .unwrap();
+            a.extend(sync(&mut w1, &mut r1, "a-done").await);
+            let b = read_until(&mut r2, |l| l.iter().any(|x| x.contains(":open"))).await;
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+            (a, b)
+        },
+    )
+    .await;
+    let chanmodes = find(&a, "CHANMODES=");
+    assert!(chanmodes.contains("CHANMODES=b,,,nti "), "{chanmodes}");
+    assert!(
+        a.iter().any(|l| l.contains(" 472 a A ")),
+        "unknown mode: {a:?}"
+    );
+    assert_eq!(count(&a, "MODE #lab +A"), 0, "{a:?}");
+    assert!(a.iter().any(|l| l.ends_with(" 324 a #lab :+nt")), "{a:?}");
+    assert_eq!(count(&a, " 404 "), 0, "{a:?}");
+    assert!(b.iter().any(|l| l.contains("PRIVMSG #lab :open")), "{b:?}");
 }
 
 // --- offline DMs and edits ---------------------------------------------------

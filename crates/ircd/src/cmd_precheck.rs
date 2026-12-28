@@ -397,13 +397,27 @@ pub fn wire_numeric_offset(i: u16) -> u16 {
 }
 
 pub fn isupport_tokens(nick_len: u32, chan_len: u32) -> Vec<String> {
+    isupport_tokens_for(nick_len, chan_len, false)
+}
+
+/// `CHANMODES` value: org mode (`[org] enabled`) adds type-D `A` (archived).
+pub fn chanmodes_token(org: bool) -> &'static str {
+    if org {
+        "CHANMODES=b,,,ntiA"
+    } else {
+        "CHANMODES=b,,,nti"
+    }
+}
+
+/// [`isupport_tokens`], with the org-mode channel modes when `org` is set.
+pub fn isupport_tokens_for(nick_len: u32, chan_len: u32, org: bool) -> Vec<String> {
     vec![
         "CASEMAPPING=ascii".into(),
         "CHANTYPES=#".into(),
         "PREFIX=(o)@".into(),
         format!("NICKLEN={nick_len}"),
         format!("CHANNELLEN={chan_len}"),
-        "CHANMODES=b,,,nti".into(),
+        chanmodes_token(org).into(),
         "NETWORK=DSC".into(),
         "UTF8MAPPING=rfc8265".into(),
         "UTF8ONLY".into(),
@@ -674,6 +688,11 @@ mod tests {
         let tokens = isupport_tokens(30, 50);
         assert!(tokens.iter().any(|t| t.starts_with("NICKLEN=")));
         assert!(isupport_joined(30, 50).contains("CASEMAPPING=ascii"));
+        assert!(tokens.iter().any(|t| t == "CHANMODES=b,,,nti"));
+        assert!(isupport_tokens_for(30, 50, true)
+            .iter()
+            .any(|t| t == "CHANMODES=b,,,ntiA"));
+        assert_eq!(isupport_tokens_for(30, 50, false), tokens);
         assert_eq!(base_cap_names().len(), 7);
         assert!(base_cap_names().contains(&"echo-message"));
         assert!(optional_cap_names(true, true).contains(&"sasl"));

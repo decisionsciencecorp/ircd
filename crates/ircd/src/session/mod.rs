@@ -28,8 +28,8 @@ mod register;
 use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
 use io::{read_line_outcome, session_deadline_at, sleep_until_deadline, IoEvent, LineOutcome};
 use message::{
-    channel_echo_ids, dm_recipient_ids, log_accepted, log_joins_on_auth, log_membership,
-    relay_client_tags, Accepted,
+    channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_joins_on_auth,
+    log_membership, relay_client_tags, Accepted,
 };
 use register::{register_step, RegInput, RegStep};
 
@@ -1184,6 +1184,8 @@ where
                             let (allowed, hist) = {
                                 let g = shared.lock().await;
                                 let allowed = match g.channel(target.as_str()) {
+                                    // Org mode `+A`: read-only for everyone.
+                                    Some(ch) if crate::org::send_blocked(ch) => false,
                                     Some(ch) if ch.members.contains(&conn_id) => true,
                                     Some(ch) if !ch.mode_n => true,
                                     Some(_) => false,
@@ -1343,6 +1345,7 @@ where
                             let allowed = {
                                 let g = shared.lock().await;
                                 match g.channel(target.as_str()) {
+                                    Some(ch) if crate::org::send_blocked(ch) => false,
                                     Some(ch) if ch.members.contains(&conn_id) => true,
                                     Some(ch) if !ch.mode_n => true,
                                     _ => false,
@@ -1635,18 +1638,30 @@ where
                             continue;
                         };
                         let reason = msg.params.get(2).map(String::as_str).unwrap_or(nick_s);
-                        let (allowed, target_id) = {
+                        // Org mode: no live nick, but a member account of the
+                        // channel → offline kick of that account (`offline`).
+                        let (allowed, target_id, offline) = {
                             let g = shared.lock().await;
                             let target_id = g.nick_id(&ascii_casefold(target_nick.as_str()));
                             match (g.channel(chan.as_str()), target_id) {
                                 (Some(ch), Some(tid)) if ch.members.contains(&tid) => {
-                                    (is_oper || ch.is_op(conn_id), Some(tid))
+                                    (is_oper || ch.is_op(conn_id), Some(tid), None)
                                 }
-                                _ => (false, target_id),
+                                (Some(ch), None) => {
+                                    let offline = crate::org::offline_kick_account(
+                                        org_on,
+                                        ch,
+                                        &cfg.accounts,
+                                        target_nick,
+                                    );
+                                    let op = offline.is_some() && (is_oper || ch.is_op(conn_id));
+                                    (op, None, offline)
+                                }
+                                _ => (false, target_id, None),
                             }
                         };
                         if !allowed {
-                            let on_chan = {
+                            let on_chan = offline.is_some() || {
                                 let g = shared.lock().await;
                                 target_id
                                     .and_then(|tid| {
@@ -1683,6 +1698,54 @@ where
                                     )
                                     .await?;
                             }
+                            continue;
+                        }
+                        if let Some(acct) = offline.as_deref() {
+                            // Offline kick: the target nick on the wire is the
+                            // account name. Re-checked under one lock: if the
+                            // account came online meanwhile, nothing changes.
+                            let line = format!(":{prefix} KICK {chan} {acct} :{reason}\r\n");
+                            let done = {
+                                let mut g = shared.lock().await;
+                                let still_offline = g.nick_id(&ascii_casefold(acct)).is_none();
+                                let removed = match g.channel_mut(chan.as_str()) {
+                                    Some(ch) if still_offline => {
+                                        crate::org::on_offline_kick(ch, acct)
+                                    }
+                                    _ => false,
+                                };
+                                if removed {
+                                    crate::org::persist(&g, chan);
+                                    let _ = g.fanout_channel(chan.as_str(), &line, conn_id);
+                                }
+                                removed
+                            };
+                            if !done {
+                                writer
+                                    .write_all(
+                                        numeric(
+                                            server_name,
+                                            441,
+                                            nick_s,
+                                            &[
+                                                target_nick.as_str(),
+                                                chan.as_str(),
+                                                "They aren't on that channel",
+                                            ],
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await?;
+                                continue;
+                            }
+                            log_membership(
+                                event_log.as_deref(),
+                                "KICK",
+                                &prefix,
+                                Some(acct),
+                                chan,
+                            );
+                            writer.write_all(line.as_bytes()).await?;
                             continue;
                         }
                         let line = format!(":{prefix} KICK {chan} {target_nick} :{reason}\r\n");
@@ -1790,6 +1853,9 @@ where
                         let mut applied = String::new();
                         let mut applied_args: Vec<String> = Vec::new();
                         let mut last_sign: Option<char> = None;
+                        // Org `+A` / `-A` that changed the flag, in order, for
+                        // the event log (ARCHIVE / UNARCHIVE).
+                        let mut archive_changes: Vec<bool> = Vec::new();
                         let mut push_letter = |applied: &mut String, adding: bool, letter: char| {
                             let sign = if adding { '+' } else { '-' };
                             if last_sign != Some(sign) {
@@ -1882,6 +1948,17 @@ where
                                         push_letter(&mut applied, adding, 'i');
                                     }
                                 }
+                                // Org mode only; with org off `A` is unknown (472).
+                                'A' if org_on => {
+                                    let mut g = shared.lock().await;
+                                    if let Some(chan) = g.channel_mut(target.as_str()) {
+                                        if chan.archived != adding {
+                                            archive_changes.push(adding);
+                                        }
+                                        chan.archived = adding;
+                                        push_letter(&mut applied, adding, 'A');
+                                    }
+                                }
                                 'b' => {
                                     let mask = msg.params.get(mode_argi).cloned();
                                     let Some(mask) = mask else {
@@ -1958,6 +2035,15 @@ where
                                 crate::org::persist(&g, target);
                                 let _ = g.fanout_channel(target.as_str(), &line, conn_id);
                             }
+                        }
+                        for archived in archive_changes {
+                            log_archive(
+                                event_log.as_deref(),
+                                archived,
+                                &prefix,
+                                account.as_deref(),
+                                target,
+                            );
                         }
                         continue;
                     }
@@ -2116,15 +2202,31 @@ where
                             continue;
                         }
                         if target.starts_with('#') {
-                            let allowed = {
+                            let (allowed, archived) = {
                                 let g = shared.lock().await;
                                 match g.channel(target.as_str()) {
-                                    Some(ch) if ch.members.contains(&conn_id) => true,
-                                    Some(ch) if !ch.mode_n => true,
-                                    _ => false,
+                                    Some(ch) if crate::org::send_blocked(ch) => (false, true),
+                                    Some(ch) if ch.members.contains(&conn_id) => (true, false),
+                                    Some(ch) if !ch.mode_n => (true, false),
+                                    _ => (false, false),
                                 }
                             };
-                            if allowed {
+                            if archived {
+                                // The one NOTICE error: an archived (org `+A`)
+                                // channel says why it is read-only. Other
+                                // refused NOTICEs stay silent.
+                                writer
+                                    .write_all(
+                                        numeric(
+                                            server_name,
+                                            404,
+                                            nick_s,
+                                            &[target.as_str(), "Cannot send to channel"],
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await?;
+                            } else if allowed {
                                 let mut line = format!(":{prefix} NOTICE {target} :{text}\r\n");
                                 let ev = Accepted {
                                     command: "NOTICE",
@@ -2880,6 +2982,19 @@ where
 
 /// Releases admission counters and clears this connection's nick/channel state (H-03).
 /// Idempotent with the happy-path cleanup at the end of `handle_client`.
+fn release_conn(g: &mut Shared, peer: SocketAddr, conn_id: u64) {
+    g.unregister_outbox(conn_id);
+    g.release(peer);
+    let _ = g.clear_nick(conn_id);
+    let affected = g.channels_containing(conn_id);
+    for chan in affected {
+        if let Some(ch) = g.channel_mut(&chan) {
+            ch.remove_member(conn_id);
+        }
+        g.remove_channel_if_empty(&chan);
+    }
+}
+
 struct ConnRelease {
     shared: Arc<Mutex<Shared>>,
     peer: SocketAddr,
@@ -2888,21 +3003,19 @@ struct ConnRelease {
 
 impl Drop for ConnRelease {
     fn drop(&mut self) {
+        // Prefer a synchronous cleanup so a caller that joins `handle_client`
+        // (in-process tests, replace/QUIT) sees membership gone immediately.
+        // Spawn only if the Shared lock is held on this drop path.
+        if let Ok(mut g) = self.shared.try_lock() {
+            release_conn(&mut g, self.peer, self.conn_id);
+            return;
+        }
         let shared = Arc::clone(&self.shared);
         let peer = self.peer;
         let conn_id = self.conn_id;
         tokio::spawn(async move {
             let mut g = shared.lock().await;
-            g.unregister_outbox(conn_id);
-            g.release(peer);
-            let _ = g.clear_nick(conn_id);
-            let affected = g.channels_containing(conn_id);
-            for chan in affected {
-                if let Some(ch) = g.channel_mut(&chan) {
-                    ch.remove_member(conn_id);
-                }
-                g.remove_channel_if_empty(&chan);
-            }
+            release_conn(&mut g, peer, conn_id);
         });
     }
 }

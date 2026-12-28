@@ -35,6 +35,9 @@ pub struct ChannelState {
     pub mode_t: bool,
     /// +i — invite-only
     pub mode_i: bool,
+    /// +A — archived, read-only (`[org] enabled` only; `crate::org`). Always
+    /// false when org mode is off, where `A` is an unknown mode.
+    pub archived: bool,
     /// Simple ban masks (nick!user@host or nick) — baseline +b.
     pub bans: HashSet<String>,
     /// Pending invites (ClientId) cleared on JOIN or channel destroy.
@@ -53,6 +56,7 @@ impl Default for ChannelState {
             mode_n: true,
             mode_t: true,
             mode_i: false,
+            archived: false,
             bans: HashSet::new(),
             invites: HashSet::new(),
             accounts: AccountSets::default(),
@@ -194,6 +198,9 @@ impl ChannelState {
         }
         if self.mode_i {
             s.push('i');
+        }
+        if self.archived {
+            s.push('A');
         }
         s
     }

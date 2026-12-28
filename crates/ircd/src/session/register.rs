@@ -119,6 +119,7 @@ where
         cfg.server.max_nick_length,
         cfg.server.max_channel_length,
         input.has_history.then_some(CHATHISTORY_ISUPPORT_MAX),
+        cfg.org.enabled,
     )
     .await?;
     Ok(RegStep::Continue)
@@ -137,6 +138,8 @@ pub(crate) async fn try_register<W>(
     chan_len: usize,
     // When Some(max), advertise CHATHISTORY=<max> + MSGREFTYPES (F3).
     chathistory_max: Option<usize>,
+    // `[org] enabled`: advertise org-only channel modes (`+A`) in CHANMODES.
+    org_modes: bool,
 ) -> Result<()>
 where
     W: AsyncWriteExt + Unpin,
@@ -197,7 +200,8 @@ where
             .as_bytes(),
         )
         .await?;
-    let mut tokens = crate::cmd_precheck::isupport_tokens(nick_len as u32, chan_len as u32);
+    let mut tokens =
+        crate::cmd_precheck::isupport_tokens_for(nick_len as u32, chan_len as u32, org_modes);
     if let Some(max) = chathistory_max {
         tokens.extend(crate::cmd_precheck::isupport_history_tokens(max));
     }
@@ -244,6 +248,7 @@ mod tests {
             16,
             50,
             Some(200),
+            false,
         )
         .await
         .unwrap();
@@ -279,6 +284,7 @@ mod tests {
             16,
             50,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -295,6 +301,7 @@ mod tests {
             16,
             50,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -311,6 +318,7 @@ mod tests {
             16,
             50,
             None,
+            false,
         )
         .await
         .unwrap();

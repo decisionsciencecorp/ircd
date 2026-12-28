@@ -73,6 +73,8 @@ TARGMAX=NAMES:1,LIST:1,KICK:1,WHOIS:1,PRIVMSG:4,NOTICE:4,INVITE:0
 - Type B and C: none
 - Type D (flag): `n`, `t`, `i`
 
+In [org mode](#org-mode) the token is `CHANMODES=b,,,ntiA`: type D adds `A` (archived, read-only). With org mode off it is always `CHANMODES=b,,,nti` and `A` is an unknown mode.
+
 When history is enabled, these tokens are added:
 
 ```text
@@ -113,7 +115,7 @@ Verbs are ASCII case-insensitive. An unknown verb is `421`. A known verb with to
 | `JOIN` | `#` channels. Creates the channel and grants `+o` to the founder. Respects `+i`, `+b`, per-client and per-channel caps. Channel keys (`+k`) are not implemented; a key parameter is not a password check. |
 | `PART` | Reason is included on the fanout. Parting a channel you are not on is `442`. |
 | `PRIVMSG` | Channel or nick. Channel send requires membership when `+n` is set (the default). Unknown nick is `401`. |
-| `NOTICE` | Same routing as `PRIVMSG`. Failures produce no numeric. |
+| `NOTICE` | Same routing as `PRIVMSG`. Failures produce no numeric, except `404` to an [archived](#archived-channels) org-mode channel. |
 | `TAGMSG` | Tag-only message. Requires `message-tags`. |
 | `TOPIC` | Read with no text. Set with text. `+t` (default) limits changes to channel ops. Control characters are rejected. Length is `max_topic_bytes`. |
 | `NAMES` | One channel. Ops are prefixed with `@`. Long lists are split to fit `max_line_bytes`. |
@@ -121,7 +123,7 @@ Verbs are ASCII case-insensitive. An unknown verb is `421`. A known verb with to
 | `WHO` | Channel or mask. Flags include `H` or `G` (here / gone) and `@` for ops. WHOX is not advertised and not implemented. |
 | `WHOIS` | `311`, `301` when away, `312`, `319`, `318`. `313` when the nick is an operator. `330` when the nick has a SASL account. |
 | `INVITE` | Ops may invite. On a channel that is not `+i`, any member may invite. Success is `341` and the target receives `INVITE`. `403` unknown channel, `442` you are not on it, `482` not op when ops are required, `401` no such nick, `443` already on the channel. |
-| `KICK` | Channel op or IRC operator. Not op is `482`. Reason is on the wire. Kick does not ban. |
+| `KICK` | Channel op or IRC operator. Not op is `482`. Target not on the channel is `441`. Reason is on the wire. Kick does not ban. In [org mode](#org-mode) the target may be a member account that is offline. |
 | `MODE` | See below. |
 | `AWAY` | With text: set away, reply `306`. With no text: clear, reply `305`. WHOIS and a `PRIVMSG` to an away nick include `301`. `WHO` uses `G` while away and `H` otherwise. |
 | `MOTD` | `375` / `372` / `376`. |
@@ -152,6 +154,7 @@ New channels start as `+nt`: no external messages, topic restricted to ops.
 | `+t` / `-t` | flag | Topic restricted to ops. On by default. |
 | `+i` / `-i` | flag | Invite-only. Uninvited `JOIN` is `473`. |
 | `+b` / `-b` | param, mask | Ban. `JOIN` of a banned nick is `474`. `MODE #chan b` (no mask) lists bans as `367` and ends with `368`. |
+| `+A` / `-A` | flag | [Org mode](#org-mode) only: archived, read-only. Elsewhere `472`. |
 | query | `MODE #chan` | `324` with the current mode string. |
 
 Several parameter modes may be set in one command. `MODE #chan +oo alice bob` consumes one nick per `o`.
@@ -265,23 +268,46 @@ A ticket is a bearer credential until it expires. Keep lifetimes short, and send
 
 ### Persistent channels
 
-Channels are not destroyed when the last member leaves, and they survive a restart. The store keeps, per channel: the name, topic, `+n` / `+t` / `+i`, ban masks, the **member accounts**, the **operator accounts**, and the **invited accounts**. Connections are not stored; a client rejoins after it reconnects.
+Channels are not destroyed when the last member leaves, and they survive a restart. The store keeps, per channel: the name, topic, `+n` / `+t` / `+i`, the archived flag `+A`, ban masks, the **member accounts**, the **operator accounts**, and the **invited accounts**. Connections are not stored; a client rejoins after it reconnects.
 
 | Event | Effect on the channel's accounts |
 |-------|----------------------------------|
 | `JOIN` creates the channel | Joiner's account is a member and an operator account. |
 | `JOIN` an existing channel | Account becomes a member; its invite, if any, is used up. It gets `+o` only if it is an operator account. Being first into an empty channel does **not** make it op. |
 | `PART`, or `KICK` of the account's connection | Account is no longer a member. Operator status is kept. |
+| `KICK` of an offline account | Account is no longer a member **and** no longer an operator account ([below](#offline-kick)). |
 | `QUIT`, disconnect, replacement | Nothing. The account stays a member. |
 | `MODE #c +o nick` / `-o nick` | That nick's account is added to / removed from the operator accounts. |
 | `INVITE nick #c` | That account is recorded as invited. The nick may name a configured account that is offline; the inviter gets `341` and nobody receives an `INVITE` line. |
-| `TOPIC`, `MODE +n/+t/+i/+b` | Stored. |
+| `TOPIC`, `MODE +n/+t/+i/+b/+A` | Stored. |
 
 `+i` admits an account that is a member or has been invited (and opers, as before). So a member can rejoin an invite-only channel after a disconnect, but not after it parts.
 
 `LIST` omits a `+i` channel unless your account is a member or invited. `CHATHISTORY TARGETS` lists channels you are on **and** channels your account is a member of (so a reconnected client can see where it has history before rejoining), and never a `+i` channel your account may not see. Other `CHATHISTORY` subcommands still require you to be on the channel.
 
-Not available: kicking an account that is offline (`KICK` needs the nick online). Use `+b` or remove the account from the config.
+### Offline kick
+
+`KICK #c <account> [:reason]` also works when no connection holds that nick, as long as `<account>` is a configured account (ASCII case-insensitive) that is a member account of `#c`. A channel op (`+o`) or an IRC operator may do it. The server:
+
+- removes the account from the channel's member accounts and from its operator accounts, and stores the change, so the account is not opped if it joins again (and, on a `+i` channel, needs a new invite to get back in);
+- sends `:<kicker> KICK #c <account> :<reason>` to the kicker and to every connection on `#c`, with the canonical account name from `[[accounts]]` as the target;
+- writes an ordinary `KICK` membership record to the event log, when it is on ([EVENT-LOG.md § 4.1](EVENT-LOG.md#41-membership-records)).
+
+An account that is not configured or not a member is still `441`, and a kicker who is not op is still `482`. A nick that is online but not on the channel is `441` as before: kick it after it joins. Kick does not ban; add `+b` to keep it out. With org mode off, `KICK` needs the nick online.
+
+### Archived channels
+
+`MODE #c +A` archives a channel; `MODE #c -A` unarchives it. Only a channel op or an IRC operator may change it (`482` otherwise). The flag is stored with the channel and survives a restart; `MODE #c` (`324`) shows it, for example `+ntA`.
+
+While a channel is archived it is read-only for everyone, ops included:
+
+- `PRIVMSG`, `NOTICE`, and `TAGMSG` to it are refused with `404 <nick> #c :Cannot send to channel`. That covers edits (`+dsc/edit`), deletes (`+dsc/delete`), reactions, and typing. This is the one case where a channel `NOTICE` gets an error numeric. Refused messages are not relayed, stored, or logged.
+- `JOIN`, `PART`, `NAMES`, `TOPIC`, `MODE`, `INVITE`, and `KICK` work as usual.
+- History stays readable: JOIN replay and `CHATHISTORY` serve the stored messages.
+
+With the event log on, a change of the flag writes one `ARCHIVE` or `UNARCHIVE` record ([EVENT-LOG.md § 4.2](EVENT-LOG.md#42-archive-records)). Setting `+A` on a channel that is already archived is relayed but writes nothing.
+
+With org mode off, `A` is not a mode: `MODE #c +A` is `472` and changes nothing.
 
 ### Offline direct messages
 

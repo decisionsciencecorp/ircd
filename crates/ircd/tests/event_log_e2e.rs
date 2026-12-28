@@ -1,6 +1,7 @@
 //! Sidecar event log (docs/EVENT-LOG.md): one NDJSON record per accepted
 //! PRIVMSG / NOTICE / TAGMSG, channel and nick, written on the sender session,
-//! plus JOIN / PART / KICK membership records for SASL accounts.
+//! plus JOIN / PART / KICK membership records for SASL accounts, and (org
+//! mode) ARCHIVE / UNARCHIVE channel records.
 
 mod common;
 
@@ -13,6 +14,7 @@ use common::{base_cfg, read_until, with_client, with_three_clients, with_two_cli
 use ircd::config::AccountSection;
 use ircd::event_log::EventLog;
 use ircd::history::HistoryStore;
+use ircd::org::OrgStore;
 use ircd::state::Shared;
 use serde_json::Value;
 use tempfile::{tempdir, TempDir};
@@ -34,6 +36,11 @@ struct Fixture {
 }
 
 fn fixture(with_history: bool, with_log: bool) -> Fixture {
+    fixture_with(with_history, with_log, false)
+}
+
+/// [`fixture`], optionally with `[org]` on (store in the same `data` dir).
+fn fixture_with(with_history: bool, with_log: bool, org: bool) -> Fixture {
     let dir = tempdir().unwrap();
     let hist_path = dir.path().join("data").join("history.sqlite3");
     let log_path = dir.path().join("data").join("events.ndjson");
@@ -44,10 +51,14 @@ fn fixture(with_history: bool, with_log: bool) -> Fixture {
         name: "bob".into(),
         password: "hunter2".into(),
     });
+    cfg.org.enabled = org;
+    cfg.org.path = dir.path().join("data").join("org.sqlite3");
     let store = with_history.then(|| Arc::new(HistoryStore::open(&hist_path, 100).unwrap()));
     let log = with_log.then(|| Arc::new(EventLog::open(&log_path).unwrap()));
+    let org_store = org.then(|| Arc::new(OrgStore::open(&cfg.org.path).unwrap()));
     let mut state = Shared::new(Arc::new(cfg), store.clone());
     state.set_event_log(log);
+    state.set_org_store(org_store).unwrap();
     Fixture {
         dir,
         log_path,
@@ -701,4 +712,71 @@ fn binary_refuses_start_when_log_is_group_or_world_readable() {
         let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, loose, "not chmod-ed into compliance");
     }
+}
+
+/// `[org]` on with the log: offline `KICK` is an ordinary membership record
+/// (kicked account in `account`, `target_account` null); `MODE +A` / `-A`
+/// write `ARCHIVE` / `UNARCHIVE` with the operator's account, only when the
+/// flag changes. Sends refused while archived are not written.
+#[tokio::test(flavor = "multi_thread")]
+async fn org_offline_kick_and_archive_records() {
+    let fx = fixture_with(false, true, true);
+    let alice = with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            sasl_login(&mut w1, &mut r1, "alice", ALICE_PLAIN).await;
+            sasl_login(&mut w2, &mut r2, "bob", BOB_PLAIN).await;
+            w1.write_all(b"JOIN #m\r\n").await.unwrap();
+            let _ = read_until(&mut r1, |l| l.iter().any(|x| x.contains("366"))).await;
+            w2.write_all(b"JOIN #m\r\nQUIT :gone\r\n").await.unwrap();
+            let _ = read_until(&mut r1, |l| l.iter().any(|x| x.contains("QUIT :gone"))).await;
+            w1.write_all(
+                b"KICK #m bob :offline\r\nMODE #m +A\r\nMODE #m +A\r\nPRIVMSG #m :refused\r\nMODE #m -A\r\nPRIVMSG #m :marker\r\nPING :done\r\n",
+            )
+            .await
+            .unwrap();
+            let lines = read_until(&mut r1, |l| l.iter().any(|x| x.ends_with(":done"))).await;
+            w1.write_all(b"QUIT :x\r\n").await.unwrap();
+            lines
+        },
+    )
+    .await;
+    assert!(
+        alice.iter().any(|l| l.contains("KICK #m bob :offline")),
+        "{alice:?}"
+    );
+    assert!(alice.iter().any(|l| l.contains(" 404 alice #m ")), "{alice:?}");
+
+    let recs = wait_records(&fx.log_path, 6).await;
+    let got: Vec<(String, String)> = recs
+        .iter()
+        .map(|r| {
+            assert_v1_shape(r);
+            (
+                r["command"].as_str().unwrap().to_string(),
+                r["account"].as_str().unwrap_or("null").to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("JOIN", "alice"),
+        ("JOIN", "bob"),
+        ("KICK", "bob"),
+        ("ARCHIVE", "alice"),
+        ("UNARCHIVE", "alice"),
+        ("PRIVMSG", "alice"),
+    ]
+    .iter()
+    .map(|(c, a)| (c.to_string(), a.to_string()))
+    .collect();
+    assert_eq!(got, want, "one ARCHIVE for two +A, none for the 404: {recs:?}");
+    for rec in &recs[2..5] {
+        assert_eq!(rec["prefix"], "alice!alice@dsc.local", "{rec}");
+        assert_eq!(rec["target"], "#m", "{rec}");
+        assert!(rec["target_account"].is_null(), "{rec}");
+        assert_eq!(rec["text"], "", "{rec}");
+        assert!(rec["tags"].as_object().unwrap().is_empty(), "{rec}");
+        assert!(rec["msgid"].as_str().unwrap().starts_with("dse-"), "{rec}");
+    }
+    assert_eq!(recs[5]["text"], "marker");
 }

@@ -98,6 +98,23 @@ pub(super) fn log_membership(
     true
 }
 
+/// Org mode `MODE #c +A` / `-A` that changed the flag: one `ARCHIVE` or
+/// `UNARCHIVE` record. `account` is the **operator** who set the mode (not a
+/// membership change); `target` is the channel, `target_account` is `null`.
+/// Writes nothing when the log is off or the operator has no SASL account.
+pub(super) fn log_archive(
+    log: Option<&EventLog>,
+    archived: bool,
+    prefix: &str,
+    op_account: Option<&str>,
+    channel: &str,
+) -> bool {
+    let command = if archived { "ARCHIVE" } else { "UNARCHIVE" };
+    // Same record shape as a membership record; only the meaning of
+    // `account` differs (docs/EVENT-LOG.md § 4.2).
+    log_membership(log, command, prefix, op_account, channel)
+}
+
 /// SASL success while already in channels: one `JOIN` record per channel, in
 /// name order. Call only on the transition from unauthenticated to
 /// authenticated. Returns the number of records queued.
@@ -357,6 +374,30 @@ mod tests {
             assert!(rec["tags"].as_object().unwrap().is_empty());
             assert!(rec["msgid"].as_str().unwrap().starts_with("dse-"), "{rec}");
             assert_eq!(rec.as_object().unwrap().len(), 10);
+        }
+    }
+
+    #[test]
+    fn archive_records_name_the_operator() {
+        let op = Some("carol");
+        assert!(!log_archive(None, true, "op!o@h", op, "#c"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d").join("events.ndjson");
+        let log = EventLog::open(&path).unwrap();
+        assert!(!log_archive(Some(&log), true, "op!o@h", None, "#c"));
+        assert!(log_archive(Some(&log), true, "op!o@h", op, "#c"));
+        assert!(log_archive(Some(&log), false, "op!o@h", op, "#c"));
+        drop(log);
+        let recs = read_records(&path);
+        assert_eq!(recs.len(), 2);
+        for (rec, cmd) in recs.iter().zip(["ARCHIVE", "UNARCHIVE"]) {
+            assert_eq!(rec["command"], cmd, "{rec}");
+            assert_eq!(rec["prefix"], "op!o@h");
+            assert_eq!(rec["account"], "carol", "operator's account: {rec}");
+            assert!(rec["target_account"].is_null(), "{rec}");
+            assert_eq!(rec["target"], "#c");
+            assert_eq!(rec["text"], "");
+            assert!(rec["msgid"].as_str().unwrap().starts_with("dse-"), "{rec}");
         }
     }
 }
