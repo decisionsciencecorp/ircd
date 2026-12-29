@@ -96,11 +96,12 @@ MSGREFTYPES=msgid,timestamp
 | `message-tags` | always | Tags on `PRIVMSG` / `NOTICE` / `TAGMSG`. Client-only tags (`+tag`) are relayed. A tag block that does not fit is `417`. |
 | `server-time` | always | `time` tag on relayed lines, as an IRC timestamp. |
 | `account-tag` | always | `account` tag on messages from a SASL-authenticated client, and WHOIS `330`. |
-| `batch` | always | `CHATHISTORY` replies are wrapped in `BATCH +/-` of type `draft/chathistory`, with `@batch=` on the inner lines. |
+| `batch` | always | `CHATHISTORY` replies are wrapped in `BATCH +/-` of type `draft/chathistory`, with `@batch=` on the inner lines. In org mode, also required for [multiline messages](#multiline-messages). |
 | `away-notify` | always | `AWAY` / unaway is sent to other clients who share a channel. Not echoed to yourself. |
 | `echo-message` | always | You receive a copy of each `PRIVMSG`, `NOTICE`, and `TAGMSG` you send that the server accepted. See [Echo message](#echo-message). |
 | `sasl=PLAIN` | at least one `[[accounts]]` entry | `AUTHENTICATE` with mechanism `PLAIN` only. |
 | `draft/chathistory` | history store enabled | Negotiating it suppresses JOIN auto-replay. The `CHATHISTORY` verb itself follows the history store, not only this cap. |
+| `draft/multiline=max-bytes=16384,max-lines=200` | [org mode](#org-mode) only | Send and receive one message as a `BATCH` of lines. Needs `batch` too. See [Multiline messages](#multiline-messages). |
 
 Capabilities that are **not** advertised (`multi-prefix`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `sasl` mechanisms other than PLAIN, STS, and others) `NAK` if requested. Do not treat a `NAK` as a server bug.
 
@@ -325,6 +326,113 @@ Two client tags (they need `message-tags`) express edits and deletes. The daemon
 | Delete | `@+dsc/delete=<msgid> TAGMSG <target>` | Relays and logs it like any `TAGMSG`. |
 
 With org mode off, `+dsc/edit` is an ordinary client tag and the message is stored in history like any other.
+
+### Multiline messages
+
+Org mode implements the IRCv3 [`draft/multiline`](https://ircv3.net/specs/extensions/multiline) work-in-progress spec, with the `draft/` names (`draft/multiline` capability and batch type, `draft/multiline-concat` tag). `CAP LS` lists:
+
+```text
+draft/multiline=max-bytes=16384,max-lines=200
+```
+
+A client must enable **both** `batch` and `draft/multiline` to send a batch, and receives batches only when it has both. With org mode off the capability is not advertised (`CAP REQ` is `NAK`), `BATCH` is `421`, and a `batch` tag on a message is ignored as before.
+
+#### Sending
+
+```text
+@+draft/reply=dsc41 BATCH +b1 draft/multiline #lab
+@batch=b1 PRIVMSG #lab :  hello  
+@batch=b1 PRIVMSG #lab :
+@batch=b1 PRIVMSG #lab :how is 
+@batch=b1;draft/multiline-concat PRIVMSG #lab :everyone?
+BATCH -b1
+```
+
+The combined value of this message is `"  hello  \n\nhow is everyone?"`: lines joined by one LF, except that a line tagged `draft/multiline-concat` is appended to the previous one with nothing in between. No LF follows the last line.
+
+| Rule | Detail |
+|------|--------|
+| Reference | `+<ref>` opens, `-<ref>` closes. Any non-empty token; it only matches lines to the batch and never appears in what others receive. |
+| One at a time | One open batch per connection. Another `BATCH +` while one is open is refused; the open one continues. |
+| Target | A channel or nick, exactly as for `PRIVMSG`. Every line's target must equal it (ASCII case-insensitive). |
+| Command | Every line is `PRIVMSG`, or every line is `NOTICE`. Nothing else may carry the batch tag. |
+| Tags on lines | Only `batch` and `draft/multiline-concat`. Client-only tags (`+dsc/edit`, `+draft/reply`, …) go on the opening `BATCH` and apply to the whole message. |
+| Text | Send it as the trailing parameter (`:text`). Leading and trailing spaces are kept exactly. Control characters are refused, as for a single `PRIVMSG`. |
+| Blank lines | Allowed (`PRIVMSG #lab :`), and kept for clients that support multiline. A blank line may not carry `draft/multiline-concat`, and a batch may not be blank only. |
+| `max-lines` | 200 `PRIVMSG` / `NOTICE` lines, concat lines included. |
+| `max-bytes` | 16384 bytes of combined value, counting each joining LF as one byte. Exactly 16384 is accepted. |
+| Wire lines | Each line is still an ordinary IRC line (server limit `max_line_bytes`, default 8192). Clients should keep each line within 512 bytes: split a long line on a UTF-8 character boundary, preferably after a space (the space stays at the end of the first piece), and send the rest with `draft/multiline-concat`. |
+| Other traffic | `PING` and any other command may be sent while a batch is open; it is handled at once. Nothing of the batch is delivered before `BATCH -`. |
+| Disconnect | `QUIT` or a dropped connection before `BATCH -` discards the batch: nothing is delivered, stored, or logged. |
+| Flood control | The opening `BATCH` counts as one line. The batch's lines and its `BATCH -` do not count while it is being collected. After a `FAIL`, the rest of that batch counts as ordinary lines. |
+
+#### Errors
+
+A refused batch is answered with one standard reply and delivers nothing:
+
+```text
+:server FAIL BATCH MULTILINE_MAX_BYTES 16384 :Multiline batch max-bytes exceeded
+:server FAIL BATCH MULTILINE_MAX_LINES 200 :Multiline batch max-lines exceeded
+:server FAIL BATCH MULTILINE_INVALID_TARGET <batch-target> <line-target> :Invalid multiline target
+:server FAIL BATCH MULTILINE_INVALID :<reason>
+```
+
+`MULTILINE_INVALID` reasons, verbatim:
+
+| Reason | Cause |
+|--------|-------|
+| `Invalid multiline batch` | Mixed `PRIVMSG` / `NOTICE`, another command with the batch tag, a line without target or text, or a line refused for its tag block (`417`). |
+| `Invalid multiline batch with control characters` | A line contains a control character. |
+| `Invalid multiline batch with concatenated blank line` | A blank line carries `draft/multiline-concat`. |
+| `Invalid multiline batch with blank lines only` | Every line is blank (sent at `BATCH -`). |
+| `Invalid multiline batch with no lines` | `BATCH -` right after `BATCH +` (sent at `BATCH -`). |
+| `Only batch and draft/multiline-concat tags are allowed inside a multiline batch` | A line carries another tag. |
+| `Another multiline batch is already open` | A second `BATCH +`. |
+| `Unsupported batch type` | `BATCH +ref <type>` with a type other than `draft/multiline`. |
+| `Multiline batch needs a target` | No target on `BATCH +`. |
+| `BATCH needs a reference tag` | `BATCH` without `+ref` / `-ref`. |
+| `Negotiate batch and draft/multiline before sending a multiline batch` | The client lacks one of the two capabilities. |
+
+`FAIL` is sent as soon as the error is seen, which for line errors is before `BATCH -`. The remaining lines of that batch and its `BATCH -` are then dropped without further replies. A `PRIVMSG`, `NOTICE`, or `TAGMSG` whose `batch` tag does not name the open batch (for example, a line of a refused batch) is dropped without a reply; other commands with a `batch` tag are processed normally.
+
+A valid batch then goes through the normal `PRIVMSG` / `NOTICE` checks with its batch target, so delivery errors are the usual numerics: `404` for a channel you may not send to (including an [archived](#archived-channels) channel), `401` for an unknown nick. `NOTICE` stays silent except for an archived channel.
+
+#### Receiving
+
+A client with `batch` and `draft/multiline` receives the lines exactly as the sender composed them:
+
+```text
+@+draft/reply=dsc41;account=alice;msgid=dsc4190;time=2026-12-29T10:00:00.000Z :alice!alice@dsc.local BATCH +ml42 draft/multiline #lab
+@batch=ml42 :alice!alice@dsc.local PRIVMSG #lab :  hello  
+@batch=ml42 :alice!alice@dsc.local PRIVMSG #lab :
+@batch=ml42 :alice!alice@dsc.local PRIVMSG #lab :how is 
+@batch=ml42;draft/multiline-concat :alice!alice@dsc.local PRIVMSG #lab :everyone?
+:alice!alice@dsc.local BATCH -ml42
+```
+
+- `msgid`, `time`, `account`, and client tags are on the opening `BATCH` only, filtered by your capabilities like any message (`msgid` and client tags need `message-tags`; tag order is not significant). Inner lines carry only `batch` and `draft/multiline-concat`. `time` is always present for clients with `server-time`. A `NOTICE` batch has no `account` tag, as for a single `NOTICE`.
+- The reference (`ml<n>`) is chosen by the server. The close line carries the sender's prefix.
+- The whole batch is written in one piece: no other line reaches you between the opening `BATCH` and its close.
+- With `echo-message`, the sender receives the same batch, with the same `msgid`.
+
+A client **without** both capabilities receives the component lines as separate messages, with no `BATCH` lines and **without blank lines**. Concat lines arrive as separate lines (the sender's split points, so a split after a space reads naturally). The first line carries every tag of the message (`msgid`, `time`, `account`, client tags); later lines carry only `time` and `account`:
+
+```text
+@+draft/reply=dsc41;account=alice;msgid=dsc4190;time=… :alice!alice@dsc.local PRIVMSG #lab :  hello  
+@account=alice;time=… :alice!alice@dsc.local PRIVMSG #lab :how is 
+@account=alice;time=… :alice!alice@dsc.local PRIVMSG #lab :everyone?
+```
+
+#### Storage, history, and the event log
+
+- A multiline message is **one** message: one `msgid`, one SQLite history row for a channel `PRIVMSG`, and one event-log record. Both store the combined value, LFs included ([EVENT-LOG.md § 13](EVENT-LOG.md#13-org-mode-multiline-messages)).
+- History keeps the text, not the line composition. `CHATHISTORY` and JOIN auto-replay rebuild lines from it: one line per LF-separated segment, and in org mode a segment longer than 350 bytes is split on a UTF-8 (preferably word) boundary into `draft/multiline-concat` lines. A capable client gets a `draft/multiline` batch; inside a `CHATHISTORY` batch it is nested, and its opening line carries `@batch=chathist` with the `msgid` and `time`. Other clients get the lines without blanks, `msgid` on the first, each tagged `@batch=chathist` when they enabled `batch`. A history row without an LF and no longer than 350 bytes replays as the single line it always was.
+- A raw LF never appears inside a wire line.
+- **Edit:** put `+dsc/edit=<msgid>` on the opening `BATCH`; the combined value is the full replacement text. **Delete:** `@+dsc/delete=<msgid> TAGMSG <target>` with the message's one `msgid` removes the whole message. There is no `REDACT` command.
+
+#### Server queues
+
+A batch is one entry in each recipient's outbound queue (64 entries). A maximal batch (200 lines, 16384 bytes, a full 4096-byte client tag block) renders below 64 KiB, the WebSocket bridge's buffer. If a recipient's queue is full, the whole batch is dropped for that recipient, never part of it, under the same slow-consumer policy as single messages.
 
 ## WebSocket
 

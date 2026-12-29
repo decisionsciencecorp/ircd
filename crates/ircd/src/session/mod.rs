@@ -23,6 +23,7 @@ mod cap;
 mod chathistory;
 mod io;
 mod message;
+mod multiline;
 mod register;
 
 use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
@@ -31,6 +32,7 @@ use message::{
     channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_joins_on_auth,
     log_join, log_membership, log_op, relay_client_tags, Accepted,
 };
+use multiline::{Batches, Step};
 use register::{register_step, RegInput, RegStep};
 
 pub async fn handle_client<R, W>(
@@ -129,9 +131,11 @@ where
         let g = shared.lock().await;
         (g.history_store().is_some(), g.event_log())
     };
-    let cap_list = advertised_caps(has_accounts, has_history);
     // `[org] enabled` (crate::org). Off: every org hook below is a no-op.
     let org_on = cfg.org.enabled;
+    let cap_list = advertised_caps(has_accounts, has_history, org_on);
+    // Org mode: the open IRCv3 `draft/multiline` client batch, if any.
+    let mut batches = Batches::default();
 
     // Event-driven select! between member outbox and buffered reads (H-07/H-08 / C9).
     // Coverage must not dictate production scheduling — prefer outbox (biased).
@@ -158,6 +162,13 @@ where
             match event {
                 IoEvent::Outbox(None) => return Ok(()),
                 IoEvent::Outbox(Some(raw_line)) => {
+                    // One outbox entry is one whole multiline batch: render it
+                    // for this client's caps and write it in one piece.
+                    if org_on && multiline::is_payload(raw_line.as_ref()) {
+                        let out = multiline::adapt(raw_line.as_ref(), &enabled_caps, None);
+                        writer.write_all(out.as_bytes()).await?;
+                        continue;
+                    }
                     let line = adapt_bus_line(raw_line.as_ref(), &enabled_caps);
                     writer.write_all(line.as_bytes()).await?;
                     if line.starts_with("ERROR ") {
@@ -223,21 +234,29 @@ where
             }
         };
 
+        let parsed = RawLine::parse(&raw);
+        // Org mode: the lines and close of an open multiline batch ride on the
+        // charge of its opening `BATCH` (one batch = one line).
+        let batch_line = org_on && parsed.as_ref().is_some_and(|m| batches.is_free(m));
         // Simple recv flood guard (line count per window).
-        if flood_window_start.elapsed() >= flood_window {
-            flood_window_start = Instant::now();
-            flood_count = 0;
-        }
-        flood_count = flood_count.saturating_add(1);
-        if flood_count > flood_limit {
-            let _ = writer
-                .write_all(format!("ERROR :Closing Link: [{peer}] (Excess Flood)\r\n").as_bytes())
-                .await;
-            info!(%peer, "excess flood; closing");
-            break;
+        if !batch_line {
+            if flood_window_start.elapsed() >= flood_window {
+                flood_window_start = Instant::now();
+                flood_count = 0;
+            }
+            flood_count = flood_count.saturating_add(1);
+            if flood_count > flood_limit {
+                let _ = writer
+                    .write_all(
+                        format!("ERROR :Closing Link: [{peer}] (Excess Flood)\r\n").as_bytes(),
+                    )
+                    .await;
+                info!(%peer, "excess flood; closing");
+                break;
+            }
         }
         last_activity = Instant::now();
-        let Some(msg) = RawLine::parse(&raw) else {
+        let Some(msg) = parsed else {
             continue;
         };
         if validate_tag_block(msg.tags.as_deref()).is_some() {
@@ -252,8 +271,28 @@ where
                     .as_bytes(),
                 )
                 .await?;
+            if let Some(fail) = batches.poison(&msg) {
+                writer.write_all(fail.line(server_name).as_bytes()).await?;
+            }
             continue;
         }
+        // Org mode: collect `draft/multiline` batches (session/multiline.rs).
+        // A finished batch continues below as one PRIVMSG / NOTICE whose text
+        // is the combined value; `ml_ready` keeps its component lines.
+        let (msg, ml_ready) = if org_on && registered {
+            match batches.intercept(msg, &enabled_caps) {
+                Step::Pass(msg) => (msg, None),
+                Step::Consumed => continue,
+                Step::Fail(fail) => {
+                    writer.write_all(fail.line(server_name).as_bytes()).await?;
+                    continue;
+                }
+                Step::Ready(ready) => (ready.to_msg(), Some(ready)),
+            }
+        } else {
+            (msg, None)
+        };
+        let ml = ml_ready.as_ref();
         let cmd = Command::from_raw(&msg);
         let _lane = cmd.lane();
 
@@ -1058,8 +1097,12 @@ where
                                         store.latest_async(chan.to_string(), lim).await
                                     {
                                         for h in rows {
-                                            let line =
-                                                adapt_bus_line(&h.tagged_privmsg(), &enabled_caps);
+                                            let line = multiline::replay(
+                                                &h,
+                                                &enabled_caps,
+                                                None,
+                                                org_on,
+                                            );
                                             writer.write_all(line.as_bytes()).await?;
                                         }
                                     }
@@ -1147,6 +1190,7 @@ where
                             server_name,
                             &rows,
                             &enabled_caps,
+                            org_on,
                         )
                         .await?;
                         continue;
@@ -1168,7 +1212,9 @@ where
                                 .await?;
                             continue;
                         };
-                        if field_has_control(text) {
+                        // A multiline batch was checked line by line; its
+                        // combined text carries `\n` by design.
+                        if ml.is_none() && field_has_control(text) {
                             writer
                                 .write_all(
                                     numeric(
@@ -1221,12 +1267,14 @@ where
                                 {
                                     Ok(h) => {
                                         known = Some((h.msgid(), h.ts_ms));
-                                        h.tagged_privmsg()
+                                        multiline::stored_opening(ml, &h)
                                     }
-                                    Err(_) => format!(":{prefix} PRIVMSG {target} :{text}\r\n"),
+                                    Err(_) => {
+                                        multiline::opening(ml, &prefix, "PRIVMSG", target, text)
+                                    }
                                 }
                             } else {
-                                format!(":{prefix} PRIVMSG {target} :{text}\r\n")
+                                multiline::opening(ml, &prefix, "PRIVMSG", target, text)
                             };
                             let ev = Accepted {
                                 command: "PRIVMSG",
@@ -1242,6 +1290,7 @@ where
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
+                            line = multiline::close(ml, line, &prefix);
                             let echo = channel_echo_ids(conn_id, echo_on);
                             {
                                 let g = shared.lock().await;
@@ -1279,7 +1328,7 @@ where
                                     .await?;
                                 continue;
                             };
-                            let mut line = format!(":{prefix} PRIVMSG {target} :{text}\r\n");
+                            let mut line = multiline::opening(ml, &prefix, "PRIVMSG", target, text);
                             let ev = Accepted {
                                 command: "PRIVMSG",
                                 prefix: &prefix,
@@ -1294,6 +1343,7 @@ where
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
+                            line = multiline::close(ml, line, &prefix);
                             let ids = dm_recipient_ids(tid, conn_id, echo_on);
                             let away_reply = {
                                 let g = shared.lock().await;
@@ -2210,7 +2260,8 @@ where
                             continue; // NOTICE: no error replies
                         };
                         // Drop control-bearing text silently (NOTICE has no errors).
-                        if field_has_control(text) {
+                        // A multiline batch was checked line by line.
+                        if ml.is_none() && field_has_control(text) {
                             continue;
                         }
                         if target.starts_with('#') {
@@ -2239,7 +2290,8 @@ where
                                     )
                                     .await?;
                             } else if allowed {
-                                let mut line = format!(":{prefix} NOTICE {target} :{text}\r\n");
+                                let mut line =
+                                    multiline::opening(ml, &prefix, "NOTICE", target, text);
                                 let ev = Accepted {
                                     command: "NOTICE",
                                     prefix: &prefix,
@@ -2251,6 +2303,7 @@ where
                                 };
                                 line = log_accepted(event_log.as_deref(), line, None, &ev);
                                 line = relay_client_tags(line, &msg, &enabled_caps);
+                                line = multiline::close(ml, line, &prefix);
                                 let echo = channel_echo_ids(conn_id, echo_on);
                                 {
                                     let g = shared.lock().await;
@@ -2264,7 +2317,8 @@ where
                                 g.nick_id_with_account(&ascii_casefold(target))
                             };
                             if let Some((tid, target_account)) = resolved {
-                                let mut line = format!(":{prefix} NOTICE {target} :{text}\r\n");
+                                let mut line =
+                                    multiline::opening(ml, &prefix, "NOTICE", target, text);
                                 let ev = Accepted {
                                     command: "NOTICE",
                                     prefix: &prefix,
@@ -2276,6 +2330,7 @@ where
                                 };
                                 line = log_accepted(event_log.as_deref(), line, None, &ev);
                                 line = relay_client_tags(line, &msg, &enabled_caps);
+                                line = multiline::close(ml, line, &prefix);
                                 let ids = dm_recipient_ids(Some(tid), conn_id, echo_on);
                                 let _ = shared.lock().await.fanout_ids(&ids, &line);
                             }
@@ -3046,7 +3101,7 @@ mod tests {
 
     #[test]
     fn apply_cap_req_ack_nak_enable_disable() {
-        let advertised = advertised_caps(true, false);
+        let advertised = advertised_caps(true, false, false);
         let mut enabled = HashSet::new();
         // Mixed unknown → atomic NAK, no enable
         let (ack, nak) = apply_cap_req("sasl bogon", &advertised, &mut enabled);
@@ -3066,7 +3121,7 @@ mod tests {
 
     #[test]
     fn advertised_caps_truthful_base_empty_sasl_conditional() {
-        let with = advertised_caps(true, true);
+        let with = advertised_caps(true, true, false);
         assert!(with.iter().any(|c| c.starts_with("sasl")));
         assert!(with.iter().any(|c| c == "away-notify"));
         assert!(with.iter().any(|c| c == "message-tags"));
@@ -3076,9 +3131,9 @@ mod tests {
         assert!(with.iter().any(|c| c == "server-time"));
         assert!(with.iter().any(|c| c == "echo-message"));
         assert!(!with.iter().any(|c| c == "multi-prefix"));
-        let with_no_hist = advertised_caps(true, false);
+        let with_no_hist = advertised_caps(true, false, false);
         assert!(!with_no_hist.iter().any(|c| c == "draft/chathistory"));
-        let without = advertised_caps(false, false);
+        let without = advertised_caps(false, false, false);
         assert!(without.iter().any(|c| c == "cap-notify"));
         assert!(without.iter().any(|c| c == "message-tags"));
         assert!(!without.iter().any(|c| c.starts_with("sasl")));

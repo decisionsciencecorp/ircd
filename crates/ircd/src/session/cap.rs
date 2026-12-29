@@ -23,13 +23,18 @@ pub(crate) const BASE_CAPS: &[&str] = &[
     "echo-message",
 ];
 
-pub(crate) fn advertised_caps(has_accounts: bool, has_history: bool) -> Vec<String> {
+/// `org`: `[org] enabled` adds `draft/multiline` (docs/protocol.md § Multiline
+/// messages); with org mode off the list is unchanged.
+pub(crate) fn advertised_caps(has_accounts: bool, has_history: bool, org: bool) -> Vec<String> {
     let mut caps: Vec<String> = BASE_CAPS.iter().map(|s| (*s).to_string()).collect();
     if has_accounts {
         caps.push("sasl=PLAIN".to_string());
     }
     if has_history {
         caps.push("draft/chathistory".to_string());
+    }
+    if org {
+        caps.push(super::multiline::cap_token());
     }
     caps
 }
@@ -379,7 +384,7 @@ mod tests {
 
     #[test]
     fn apply_cap_req_empty_and_disable() {
-        let adv = advertised_caps(true, true);
+        let adv = advertised_caps(true, true, false);
         let mut enabled = HashSet::new();
         let (ack, nak) = apply_cap_req("", &adv, &mut enabled);
         assert!(ack.is_empty() && nak.is_empty());
@@ -390,6 +395,39 @@ mod tests {
         assert_eq!(ack, vec!["-batch".to_string()]);
         assert!(nak.is_empty());
         assert!(!has_cap(&enabled, "batch"));
+    }
+
+    #[test]
+    fn org_mode_cap_list_adds_multiline_only() {
+        assert_eq!(
+            advertised_caps(true, true, true),
+            vec![
+                "cap-notify",
+                "message-tags",
+                "server-time",
+                "account-tag",
+                "batch",
+                "away-notify",
+                "echo-message",
+                "sasl=PLAIN",
+                "draft/chathistory",
+                "draft/multiline=max-bytes=16384,max-lines=200",
+            ]
+        );
+        assert_eq!(
+            advertised_caps(true, true, false),
+            advertised_caps(true, true, true)[..9].to_vec()
+        );
+        let mut enabled = HashSet::new();
+        let adv = advertised_caps(true, false, true);
+        let (ack, nak) = apply_cap_req("batch draft/multiline", &adv, &mut enabled);
+        assert_eq!(ack.len(), 2);
+        assert!(nak.is_empty());
+        assert!(has_cap(&enabled, "draft/multiline"));
+        let adv_off = advertised_caps(true, false, false);
+        let (ack, nak) = apply_cap_req("draft/multiline", &adv_off, &mut HashSet::new());
+        assert!(ack.is_empty());
+        assert_eq!(nak, vec!["draft/multiline".to_string()]);
     }
 
     #[tokio::test]

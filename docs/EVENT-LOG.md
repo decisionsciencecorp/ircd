@@ -1,6 +1,6 @@
 # Event log (sidecar feed)
 
-Status: **implemented** (v1). This document is the contract for the local, append-only event log that dsc-ircd writes and sidecars read. The writer is `crates/ircd/src/event_log.rs`, hooked into `PRIVMSG`, `NOTICE`, `TAGMSG`, `JOIN`, `PART`, `KICK`, org-mode `MODE +A` / `-A` and `+o` / `-o`, and SASL success in `crates/ircd/src/session/` (helpers in `session/message.rs`) and opened at startup in `main.rs`. Tests: `event_log.rs` and `session/message.rs` unit tests, `crates/ircd/tests/event_log_e2e.rs`, and (echo, org mode) `crates/ircd/tests/org_mode_e2e.rs`.
+Status: **implemented** (v1). This document is the contract for the local, append-only event log that dsc-ircd writes and sidecars read. The writer is `crates/ircd/src/event_log.rs`, hooked into `PRIVMSG`, `NOTICE`, `TAGMSG`, `JOIN`, `PART`, `KICK`, org-mode `MODE +A` / `-A` and `+o` / `-o`, and SASL success in `crates/ircd/src/session/` (helpers in `session/message.rs`) and opened at startup in `main.rs`. Tests: `event_log.rs` and `session/message.rs` unit tests, `crates/ircd/tests/event_log_e2e.rs`, (echo, org mode) `crates/ircd/tests/org_mode_e2e.rs`, and (multiline) `crates/ircd/tests/multiline_e2e.rs`.
 
 Everything here is written so that a sidecar author can work from it without guessing. Where the code shapes a decision, the relevant file is named.
 
@@ -29,14 +29,14 @@ The event log is **not**:
 - **NDJSON**: one JSON object per line.
 - **UTF-8.** IRC lines that reach this point are already valid UTF-8 strings in the daemon.
 - Every record ends with a single `\n` (LF, `0x0A`). No `\r`. No blank lines between records.
-- A record never contains a raw newline. JSON string escaping (`\n`, `\u0000`, …) covers anything that would otherwise break a line. In practice message text cannot carry CR/LF/NUL because `field_has_control` rejects or drops it first.
+- A record never contains a raw newline. JSON string escaping (`\n`, `\u0000`, …) covers anything that would otherwise break a line. Message text cannot carry CR/NUL or other control characters because `field_has_control` rejects or drops them first. The one exception is LF inside the `text` of an org-mode multiline message ([section 13](#13-org-mode-multiline-messages)), which JSON writes as `\n`.
 - **Append-only.** The daemon opens the file with `O_APPEND` and only ever adds lines at the end. It never rewrites, reorders, or deletes earlier lines.
 - **One record per `write`.** The writer serializes the full record including the trailing `\n` into one buffer and appends it in one write call, so a reader does not see half a record under normal operation.
 - **File order is authoritative.** Records appear in the order the daemon accepted the messages. `ts` is not guaranteed to be strictly increasing (wall-clock steps, millisecond collisions). Use file order, not `ts`, to sequence events.
 - **Torn tail after a crash.** If the daemon dies mid-write, the file may end without a `\n`. On the next start the writer appends a lone `\n` before its first record, so the fragment becomes its own line. Readers must skip any line that does not parse as a JSON object (see [section 11](#11-sidecar-contract)).
 - Field order inside an object is not significant. The examples below use a fixed order for readability only.
 
-Record size is bounded by existing limits: `max_line_bytes` for the IRC line plus the 4096-byte tag block cap in `ircd_core::tags::MAX_TAG_BLOCK_BYTES`, plus JSON overhead.
+Record size is bounded by existing limits: `max_line_bytes` for the IRC line plus the 4096-byte tag block cap in `ircd_core::tags::MAX_TAG_BLOCK_BYTES`, plus JSON overhead. An org-mode multiline message has at most 16384 bytes of `text` (`max-bytes`), plus the same tag block cap.
 
 ## 3. Record fields
 
@@ -52,7 +52,7 @@ Every record has exactly these fields in v1. All are always present, in message 
 | `account` | string or `null` | Messages: SASL account name of the sender, `null` when the sender did not authenticate. Recorded for all three message commands, including `NOTICE` (which today does not carry the `account` tag on the wire). Membership records: the account **whose membership changed** (the joiner, the leaver, the kicked account), never `null`. Archive records: the **operator** who set `+A` / `-A`, never `null`. Never the empty string. |
 | `target_account` | string or `null` | SASL account of the **recipient connection** for nick-target `PRIVMSG`, `NOTICE`, and `TAGMSG`, read under the same state lock that resolves the nick to a connection. In [org mode](#12-org-mode-offline-messages-edits-and-deletes), a `PRIVMSG` or `TAGMSG` to a configured account that is **offline** records that account (canonical spelling from `[[accounts]]`). `null` when the recipient did not authenticate, for every channel target, and for every membership, archive, and operator record. Never the empty string. |
 | `target` | string | Channel name or nick exactly as the sender wrote it. Not case-folded. Compare with ASCII case-folding (`CASEMAPPING=ascii`). A target starting with `#` is a channel; anything else is a nick. Membership and archive records: the channel. |
-| `text` | string | Message text: the final parameter, without the leading `:`. Always `""` for `TAGMSG`, even if the client sent a trailing parameter. Always `""` for membership and archive records (no part or kick reason). |
+| `text` | string | Message text: the final parameter, without the leading `:`. For an org-mode multiline message, the combined value with lines joined by `\n` ([section 13](#13-org-mode-multiline-messages)). Always `""` for `TAGMSG`, even if the client sent a trailing parameter. Always `""` for membership and archive records (no part or kick reason). |
 | `tags` | object | Client-only tags the sender attached. See [3.2](#32-tags). `{}` when there are none. Always `{}` for membership and archive records. |
 
 `v` is not in the card's field list. It is included because the sidecar contract says to ignore unknown fields; a version number is the one field a sidecar can use to refuse a format it does not understand instead of misreading it.
@@ -390,3 +390,20 @@ A sidecar that serves history should present the latest authorized edit in place
 **Membership.** Org mode keeps channel membership by account, and so does the log ([section 4.1](#41-membership-records)): `JOIN` adds, `PART` and `KICK` remove, disconnects change nothing. The two agree. A `KICK` of an offline account is the same record as any other `KICK`. An `INVITE` is not a membership record.
 
 **Archived channels.** `ARCHIVE` / `UNARCHIVE` records ([section 4.2](#42-archive-records)) mark when a channel became read-only and when it stopped. History written before stays authorized exactly as before; a sidecar should keep serving it.
+
+## 13. Org mode: multiline messages
+
+In org mode a client may send one message as an IRCv3 `draft/multiline` batch ([protocol.md § Multiline messages](protocol.md#multiline-messages)). The log sees the finished message, never the batch:
+
+- **One record per batch**, written when the batch closes and is accepted. A refused batch (`FAIL BATCH …`, `404`, `401`), a batch dropped because the client disconnected before `BATCH -`, and the individual lines of a batch write nothing.
+- `command` is `PRIVMSG` or `NOTICE` (every line of a batch has the same command). `target` is the batch target as the client wrote it on the opening `BATCH`.
+- `text` is the **combined value**: the lines in order, joined by one `\n` (LF), except that a line sent with `draft/multiline-concat` is joined to the previous one with nothing in between. Blank lines are kept (so `\n\n` appears), and leading and trailing spaces on every line are kept. There is no trailing `\n`. At most 16384 bytes.
+- `tags` are the client-only tags of the opening `BATCH` line. Lines inside a batch cannot carry client tags.
+- `msgid` and `ts` are those of the whole message, the same ones clients see on the opening `BATCH` (or on the first line, for clients without the capability). A channel message stored in history has a `dsc` id like any other; its SQLite row holds the same combined text.
+- Every other rule is unchanged: `+dsc/edit` on the opening `BATCH` makes the record an edit whose `text` is the full combined replacement text ([section 12](#12-org-mode-offline-messages-edits-and-deletes)); a batch to an offline account is an offline DM with `target_account` set; an archived channel refuses it.
+
+A sidecar that displays `text` should treat `\n` as a line break. A delete (`+dsc/delete`) names the single msgid and removes the whole message.
+
+```json
+{"v":1,"ts":"2026-12-29T10:00:00.000Z","msgid":"dsc4190","command":"PRIVMSG","prefix":"alice!alice@dsc.local","account":"alice","target_account":null,"target":"#lab","text":"  hello  \n\nhow is everyone?","tags":{"+note":"x"}}
+```

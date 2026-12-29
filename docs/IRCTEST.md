@@ -72,6 +72,8 @@ The controller raises `NotImplementedByController`, or simply does not claim the
 
 `echo-message` **is** advertised. It is covered in-tree by `org_mode_e2e` (`echo_message_copies_accepted_messages_to_sender_only_with_cap`). irctest's `echo-message` module is not in `-k` yet; add its cases once they pass against this controller.
 
+`draft/multiline` is advertised **only in org mode**, which the irctest controller does not enable, so it is not in the controller's capability set. It is covered in-tree by `multiline_e2e`.
+
 ## What the controller tells irctest
 
 `DscIrcdController.capabilities` in `tools/irctest/dsc_ircd.py` declares the base set the binary advertises, using irctest's `Capabilities` enum:

@@ -72,11 +72,14 @@ pub(super) fn parse_sub(params: &[String]) -> Option<(HistQuery, String, usize)>
     Some((kind, channel, limit))
 }
 
+/// `org_on` lets replay split long stored rows ([`super::multiline::replay`]);
+/// a row holding `\n` (a multiline message) is split in any mode.
 pub(super) async fn emit_history_batch<W>(
     writer: &mut W,
     server_name: &str,
     rows: &[HistMsg],
     enabled_caps: &HashSet<String>,
+    org_on: bool,
 ) -> Result<()>
 where
     W: AsyncWriteExt + Unpin,
@@ -87,11 +90,9 @@ where
             .write_all(format!(":{server_name} BATCH +chathist draft/chathistory\r\n").as_bytes())
             .await?;
     }
+    let outer = use_batch.then_some("chathist");
     for h in rows {
-        let mut line = adapt_bus_line(&h.tagged_privmsg(), enabled_caps);
-        if use_batch {
-            line = prepend_tag(&line, "batch", "chathist");
-        }
+        let line = super::multiline::replay(h, enabled_caps, outer, org_on);
         writer.write_all(line.as_bytes()).await?;
     }
     if use_batch {
@@ -211,7 +212,7 @@ mod tests {
             prefix: "n!u@h".into(),
             text: "hi".into(),
         }];
-        emit_history_batch(&mut writer, "srv", &rows, &caps)
+        emit_history_batch(&mut writer, "srv", &rows, &caps, false)
             .await
             .unwrap();
         emit_targets_batch(
@@ -248,7 +249,7 @@ mod tests {
             prefix: "a!b@c".into(),
             text: "z".into(),
         }];
-        emit_history_batch(&mut writer, "srv", &rows, &caps)
+        emit_history_batch(&mut writer, "srv", &rows, &caps, false)
             .await
             .unwrap();
         emit_targets_batch(&mut writer, "srv", &[("#x".into(), 1, 1000)], &caps)
