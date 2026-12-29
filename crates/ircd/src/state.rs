@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
@@ -264,6 +265,13 @@ pub struct Shared {
     event_log: Option<Arc<EventLog>>,
     /// Persistent channel store when `[org] enabled` (`crate::org`).
     org: Option<Arc<OrgStore>>,
+    /// Org mode `RENAME`: casefolded old channel name → current name. A
+    /// reserved name redirects `JOIN` and cannot be taken by another channel.
+    /// Always empty with org mode off.
+    channel_aliases: HashMap<String, String>,
+    /// Bumped by every rename. Sessions compare it to resync their local
+    /// channel set (a `RENAME` line can be dropped by a full outbox).
+    renames: Arc<AtomicU64>,
     ip_counts: HashMap<String, usize>,
     client_count: usize,
 }
@@ -287,6 +295,8 @@ impl Shared {
             history,
             event_log: None,
             org: None,
+            channel_aliases: HashMap::new(),
+            renames: Arc::new(AtomicU64::new(0)),
             ip_counts: HashMap::new(),
             client_count: 0,
         }
@@ -325,6 +335,7 @@ impl Shared {
                 self.channels.insert(name, ch.into_state());
                 loaded += 1;
             }
+            self.channel_aliases = store.load_aliases()?.into_iter().collect();
         }
         self.org = store;
         Ok(loaded)
@@ -374,6 +385,57 @@ impl Shared {
 
     pub fn remove_channel(&mut self, name: &str) {
         self.channels.remove(name);
+    }
+
+    /// Rename a live channel, keeping its whole state (members, ops, invites,
+    /// bans, modes, topic, accounts). The old name becomes reserved for it;
+    /// names it had before follow it; `new` stops being reserved. Returns
+    /// false (and changes nothing) when `old` does not exist. Callers check
+    /// the rules first ([`crate::org::check_rename`]).
+    pub fn rename_channel(&mut self, old: &str, new: &str) -> bool {
+        let Some(ch) = self.channels.remove(old) else {
+            return false;
+        };
+        self.channels.insert(new.to_string(), ch);
+        for target in self.channel_aliases.values_mut() {
+            if target.as_str() == old {
+                *target = new.to_string();
+            }
+        }
+        self.channel_aliases
+            .remove(&ircd_core::ascii_casefold(new));
+        self.channel_aliases
+            .insert(ircd_core::ascii_casefold(old), new.to_string());
+        self.renames.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Current name of the channel that was once called `name` (ASCII
+    /// case-insensitive), if `name` is reserved.
+    pub fn renamed_to(&self, name: &str) -> Option<&str> {
+        self.channel_aliases
+            .get(&ircd_core::ascii_casefold(name))
+            .map(String::as_str)
+    }
+
+    /// Whether `new` is unavailable to the channel now called `renaming`:
+    /// another channel has that name in any case, or it is reserved for
+    /// another channel. A name reserved for `renaming` itself is free to it.
+    pub fn rename_target_taken(&self, new: &str, renaming: &str) -> bool {
+        let folded = ircd_core::ascii_casefold(new);
+        let live = self
+            .channels
+            .keys()
+            .any(|k| k != renaming && ircd_core::ascii_casefold(k) == folded);
+        live || self
+            .channel_aliases
+            .get(&folded)
+            .is_some_and(|target| target != renaming)
+    }
+
+    /// Shared rename counter ([`Self::rename_channel`] bumps it).
+    pub fn rename_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.renames)
     }
 
     pub fn channel_names(&self) -> Vec<String> {
@@ -801,6 +863,57 @@ mod tests {
         assert!(kept.accounts.members.contains("alice"));
         s.remove_channel_if_empty("#kept");
         assert!(s.has_channel("#kept"), "org: empty channel persists");
+    }
+
+    #[test]
+    fn rename_channel_moves_state_and_tracks_reserved_names() {
+        let mut s = Shared::new(Arc::new(Config::default()), None);
+        let counter = s.rename_counter();
+        assert!(!s.rename_channel("#none", "#x"));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        {
+            let ch = s.channel_or_default("#a".into());
+            ch.members.insert(1);
+            ch.ops.insert(1);
+            ch.invites.insert(2);
+            ch.bans.insert("spam!*@*".into());
+            ch.topic = Some("t".into());
+            ch.mode_i = true;
+            ch.accounts.members.insert("alice".into());
+        }
+        s.channel_or_default("#other".into());
+        assert!(!s.rename_target_taken("#b", "#a"));
+        assert!(s.rename_target_taken("#OTHER", "#a"), "any case");
+        assert!(!s.rename_target_taken("#A", "#a"), "own name, other case");
+
+        assert!(s.rename_channel("#a", "#b"));
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert!(!s.has_channel("#a"));
+        let b = s.channel("#b").unwrap();
+        assert!(b.members.contains(&1) && b.ops.contains(&1) && b.invites.contains(&2));
+        assert!(b.bans.contains("spam!*@*") && b.mode_i);
+        assert_eq!(b.topic.as_deref(), Some("t"));
+        assert!(b.accounts.members.contains("alice"));
+        assert_eq!(s.channels_containing(1), vec!["#b".to_string()]);
+        assert_eq!(s.renamed_to("#A"), Some("#b"));
+        assert_eq!(s.renamed_to("#b"), None);
+        // Reserved for #b: free to #b, taken for everyone else.
+        assert!(!s.rename_target_taken("#a", "#b"));
+        assert!(s.rename_target_taken("#a", "#other"));
+
+        // Chain: #a and #b both lead to #c.
+        assert!(s.rename_channel("#b", "#c"));
+        assert_eq!(s.renamed_to("#a"), Some("#c"));
+        assert_eq!(s.renamed_to("#b"), Some("#c"));
+        // Back to an earlier name: it is no longer reserved.
+        assert!(s.rename_channel("#c", "#a"));
+        assert_eq!(s.renamed_to("#b"), Some("#a"));
+        assert_eq!(s.renamed_to("#c"), Some("#a"));
+        assert!(s.has_channel("#a"));
+        // Case-only: the old spelling redirects to the new one.
+        assert!(s.rename_channel("#a", "#A"));
+        assert_eq!(s.renamed_to("#a"), Some("#A"));
+        assert_eq!(counter.load(Ordering::Relaxed), 4);
     }
 
     #[test]

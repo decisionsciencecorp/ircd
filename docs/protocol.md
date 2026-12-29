@@ -101,6 +101,7 @@ MSGREFTYPES=msgid,timestamp
 | `echo-message` | always | You receive a copy of each `PRIVMSG`, `NOTICE`, and `TAGMSG` you send that the server accepted. See [Echo message](#echo-message). |
 | `sasl=PLAIN` | at least one `[[accounts]]` entry | `AUTHENTICATE` with mechanism `PLAIN` only. |
 | `draft/chathistory` | history store enabled | Negotiating it suppresses JOIN auto-replay. The `CHATHISTORY` verb itself follows the history store, not only this cap. |
+| `draft/channel-rename` | [org mode](#org-mode) only | Receive `RENAME` instead of the PART / JOIN fallback, and `FAIL JOIN CHANNEL_RENAMED` instead of `470`. See [Channel rename](#channel-rename). |
 | `draft/multiline=max-bytes=16384,max-lines=200` | [org mode](#org-mode) only | Send and receive one message as a `BATCH` of lines. Needs `batch` too. See [Multiline messages](#multiline-messages). |
 
 Capabilities that are **not** advertised (`multi-prefix`, `account-notify`, `extended-join`, `labeled-response`, `setname`, `sasl` mechanisms other than PLAIN, STS, and others) `NAK` if requested. Do not treat a `NAK` as a server bug.
@@ -138,6 +139,7 @@ Verbs are ASCII case-insensitive. An unknown verb is `421`. A known verb with to
 | `OPER` | See [OPS-HANDBOOK.md](OPS-HANDBOOK.md). Success `381`. Bad password `464`. O-line disabled `491`. |
 | `KILL` | IRC operators only. Others get `481`. The target receives `ERROR` and is disconnected. |
 | `WALLOPS` | IRC operators only. Delivered to other operators. |
+| `RENAME` | [Org mode](#channel-rename) only; `421` otherwise. Channel op renames a channel and keeps its state and history. |
 | `CHATHISTORY` | See below. |
 | `AUTHENTICATE` | SASL. See below. |
 | `PASS` | Connection password during registration. |
@@ -281,6 +283,7 @@ Channels are not destroyed when the last member leaves, and they survive a resta
 | `MODE #c +o nick` / `-o nick` | That nick's account is added to / removed from the operator accounts. |
 | `INVITE nick #c` | That account is recorded as invited. The nick may name a configured account that is offline; the inviter gets `341` and nobody receives an `INVITE` line. |
 | `TOPIC`, `MODE +n/+t/+i/+b/+A` | Stored. |
+| `RENAME #c #d` | Nothing. Every row moves to the new name, and `#c` is reserved ([below](#channel-rename)). |
 
 With the event log on, each `JOIN` record states whether the account is an operator, and a change made with `MODE +o` / `-o` writes an `OP` or `DEOP` record ([EVENT-LOG.md § 4.3](EVENT-LOG.md#43-operator-records)).
 
@@ -311,6 +314,81 @@ While a channel is archived it is read-only for everyone, ops included:
 With the event log on, a change of the flag writes one `ARCHIVE` or `UNARCHIVE` record ([EVENT-LOG.md § 4.2](EVENT-LOG.md#42-archive-records)). Setting `+A` on a channel that is already archived is relayed but writes nothing.
 
 With org mode off, `A` is not a mode: `MODE #c +A` is `472` and changes nothing.
+
+### Channel rename
+
+Org mode implements the IRCv3 [`draft/channel-rename`](https://ircv3.net/specs/extensions/channel-rename) work-in-progress spec under its `draft/` capability name. `CAP LS` lists:
+
+```text
+draft/channel-rename
+```
+
+With org mode off the capability is not advertised (`CAP REQ` is `NAK`) and `RENAME` is `421`.
+
+#### Renaming
+
+```text
+RENAME <old> <new> [:<reason>]
+```
+
+A channel op on `<old>`, or an IRC operator who is on it, may rename it. Negotiating the capability is not required to send `RENAME`. Channel names are matched exactly, as for every other command. Checks run in this order; the first that applies answers and nothing changes:
+
+| Condition | Reply |
+|-----------|-------|
+| Fewer than two parameters | `461 <nick> RENAME :Not enough parameters` |
+| No channel `<old>`, or a `+i` channel your account is neither a member of nor invited to | `403 <nick> <old> :No such channel` |
+| You are not on it | `442 <nick> <old> :You're not on that channel` |
+| You are not a channel op (and not an IRC operator) | `482 <nick> <old> :You're not channel operator` |
+| `<old>` or `<new>` starts with `#gdm-` (any case) | `FAIL RENAME CANNOT_RENAME <old> <new> :Group direct message channels cannot be renamed` |
+| The channel is [archived](#archived-channels) (`+A`) | `FAIL RENAME CANNOT_RENAME <old> <new> :Archived channels cannot be renamed` |
+| `<new>` is not a valid channel name ([rules](#nicks-and-channels)) | `FAIL RENAME CANNOT_RENAME <old> <new> :Invalid channel name` |
+| `<new>` is exactly `<old>` | `FAIL RENAME CANNOT_RENAME <old> <new> :The channel already has that name` |
+| Another channel is called `<new>` in any case, or `<new>` is a [reserved old name](#old-names) of another channel | `FAIL RENAME CHANNEL_NAME_IN_USE <old> <new> :The channel name is already taken` |
+| The reason has control characters, or is longer than `max_topic_bytes` | `FAIL RENAME CANNOT_RENAME <old> <new> :Invalid reason` / `:Reason too long` |
+
+`FAIL` lines come from the server (`:<server> FAIL …`). A name that cannot be sent as one middle parameter (empty, contains a space, starts with `:`) appears as `*`. `FAIL` is sent whether or not the client negotiated the capability. A case-only rename (`#lab` to `#Lab`) is allowed.
+
+A rename keeps everything: connected members, channel ops, pending invites, bans, `+n` / `+t` / `+i`, the topic, the member / operator / invited accounts, and the channel's history. History rows move to the new name with the same `msgid`s, before any client hears of the rename, so `CHATHISTORY` and JOIN replay on the new name serve them at once. The stored channel and its reserved old name change in one SQLite transaction and survive a restart. There is no cooldown.
+
+#### What members see
+
+Every connection on the channel, the renamer included, gets one of two renderings.
+
+**With `draft/channel-rename`:**
+
+```text
+[@msgid=<id>;time=<ts>] :<op>!<user>@dsc.local RENAME <old> <new> :<reason>
+```
+
+The reason parameter is always present and is empty when none was given. With the event log on, the line carries the `msgid` and `time` of the `RENAME` record ([EVENT-LOG.md § 4.4](EVENT-LOG.md#44-rename-records)). Tags follow the usual rules: `msgid` needs `message-tags`; `time` needs `server-time` or `message-tags`, and `server-time` adds it even with the log off.
+
+**Without it**, the client is told it left and rejoined. No state changes, and nothing is logged:
+
+```text
+:<you>!<user>@dsc.local PART <old>[ :<reason>]
+:<you>!<user>@dsc.local JOIN :<new>
+:<server> 332 <you> <new> :<topic>        (or 331 … :No topic is set)
+:<server> 353 <you> = <new> :<names>      (split like any NAMES reply)
+:<server> 366 <you> <new> :End of /NAMES list
+```
+
+The prefix is the recipient's own, not the renamer's. There is no JOIN replay. This fallback is also used for a case-only rename. The spec says it should not be, but channel names here are case-exact, so the client must learn the new spelling.
+
+After the line, the old name is gone. `PRIVMSG` / `TAGMSG` to it are `404`. `TOPIC`, `PART`, `MODE`, and the rest behave as for any channel you are not on. A multiline batch opened to the old name and closed after the rename is refused the same way.
+
+#### Old names
+
+Every name a channel had is **reserved** for that channel, ASCII case-insensitively, for good. Reserved names are stored and survive a restart. Renaming a channel back to one of its earlier names is allowed; that name is then no longer reserved, and the name it left becomes reserved. No other channel can take a reserved name: `RENAME` onto it is `CHANNEL_NAME_IN_USE`, and `JOIN` never creates a channel with it.
+
+`JOIN` of a reserved name (when no channel has exactly that name) answers:
+
+| Joiner | Reply |
+|--------|-------|
+| May see the channel (not `+i`, or its account is a member or invited), has the capability | `FAIL JOIN CHANNEL_RENAMED <old> <new> :The channel has been renamed`. Nothing else: the client joins `<new>` itself. |
+| May see the channel, no capability | `470 <nick> <old> <new> :The channel has been renamed`, then the server joins it to `<new>` as if it had sent `JOIN <new>`. The usual checks (`+i`, `+b`, limits) apply, and their numerics name `<new>`. |
+| May not see the channel | `403 <nick> <old> :No such channel`, with or without the capability. This does not reveal that the channel exists, and the name is not taken. |
+
+`<old>` is echoed as the client sent it.
 
 ### Offline direct messages
 

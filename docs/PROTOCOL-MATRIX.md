@@ -86,6 +86,7 @@ Internal phase names (`F1`, `A6`, task numbers) in the tables below are the orig
 | `draft/chathistory` | when history store live | PASS | CAP suppresses JOIN auto-replay when negotiated; verb itself is gated by live store + ISUPPORT `CHATHISTORY=` (see §D) | F3 |
 | `away-notify` | always | PASS | Shared-channel notify on set/clear/join; not to self | — |
 | `echo-message` | always | PASS | Sender gets its own accepted PRIVMSG / NOTICE / TAGMSG (channel and nick, including an offline org account) through its outbox, with the recipients' msgid / time / account / client tags; a message to oneself arrives once; no copy without the cap | `org_mode_e2e` |
+| `draft/channel-rename` | org mode only | PASS | `RENAME` by a channel op keeps members, ops, invites, bans, modes, topic, accounts, and history (same msgids); capable members get `RENAME`, others own `PART` + `JOIN` burst (not logged); `FAIL RENAME CANNOT_RENAME` / `CHANNEL_NAME_IN_USE`; old names reserved: `FAIL JOIN CHANNEL_RENAMED`, `470` + join without the cap, `403` to who may not see it | `rename_e2e`, `org.rs` / `state.rs` / `history.rs` / `session::rename` unit tests |
 | `draft/multiline=max-bytes=16384,max-lines=200` | org mode only | PASS | Client batches (PRIVMSG or NOTICE, concat, blank lines, spaces kept); `FAIL BATCH MULTILINE_*`; capable recipients get one uninterrupted batch, others the lines without blanks; one msgid / history row / event record; nested replay; batch charged as one flood line | `multiline_e2e`, `session::multiline` unit tests |
 
 Do **not** advertise a new cap in the same commit that leaves behavior incomplete.
@@ -150,6 +151,10 @@ Off by default; with it off none of these rows change behavior. Manual: [protoco
 | Multiline validation: `MULTILINE_MAX_BYTES` / `MAX_LINES` / `INVALID_TARGET` / `INVALID` | PASS | `invalid_batches_fail_and_deliver_nothing` |
 | Multiline replay (CHATHISTORY nested batch, JOIN replay split at 350 bytes, no raw LF on the wire) | PASS | `channel_batch_…`, `join_replay_splits_long_rows_without_raw_newlines` |
 | Multiline batch is one flood line; edit / offline DM / NOTICE / archived channel follow the message path; disconnect mid-batch discards it | PASS | `a_whole_batch_is_charged_as_one_line`, `edits_offline_dms_notices_and_archived_channels_use_the_message_path`, `disconnect_mid_batch_discards_it` |
+| `draft/channel-rename` advertised and `RENAME` handled in org mode only; `RENAME` stays `421` with it off | PASS | `rename_e2e::org_off_rename_is_unknown_and_not_advertised`, `cap.rs` unit tests |
+| `RENAME` keeps state and history, renders `RENAME` or the PART / JOIN fallback per caps, one `RENAME` event record between the channel's messages | PASS | `rename_e2e::rename_keeps_state_history_and_renders_per_caps` |
+| `RENAME` errors (`461` / `403` / `442` / `482`, `CANNOT_RENAME` for invalid, archived, `#gdm-`, same name, bad reason; `CHANNEL_NAME_IN_USE` in any case); case-only rename | PASS | `rename_errors_and_case_only_rename` |
+| Reserved old names: `JOIN` redirect by cap and visibility; rename back allowed; another channel cannot take one; survives restart | PASS | `join_old_name_redirects_only_who_may_see_it`, `rename_back_is_allowed_and_reserved_names_are_refused`, `rename_survives_restart` |
 | KICK of an account that is offline | MISSING | KICK needs the nick online; use `+b` or remove the account |
 
 ---

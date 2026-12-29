@@ -7,6 +7,12 @@
 //! exceeds `max_per_channel` (not on every INSERT). Global retention DELETE runs
 //! only when approximate total rows exceed `max_total_rows` (not on every INSERT
 //! under the cap).
+//!
+//! Org-mode channel rename (`draft/channel-rename`): [`HistoryStore::rename`]
+//! moves a channel's rows to the new name in one `UPDATE`, so row ids (and
+//! therefore `dsc<id>` msgids) are kept. [`HistoryStore::redirect`] is set
+//! first, under the `Shared` lock, so an append to the old name that races the
+//! rename lands under the new name too.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -54,6 +60,9 @@ struct HistInner {
 
 pub struct HistoryStore {
     inner: Mutex<HistInner>,
+    /// Renamed channel name → current name (exact names; chains flattened).
+    /// Read under `inner`, so an append resolves after any earlier rename.
+    redirects: Mutex<HashMap<String, String>>,
     max_per_channel: usize,
     max_total_rows: usize,
     /// Approximate live row count for global retention (C12).
@@ -104,6 +113,7 @@ impl HistoryStore {
                 db,
                 chan_counts: HashMap::new(),
             }),
+            redirects: Mutex::new(HashMap::new()),
             max_per_channel: max_per_channel.max(1),
             max_total_rows,
             approx_total: AtomicU64::new(0),
@@ -116,6 +126,9 @@ impl HistoryStore {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let mut g = self.inner.lock().unwrap();
+        // Resolve under `inner`: a rename's row move also runs under it.
+        let resolved = self.resolve(channel);
+        let channel = resolved.as_str();
         {
             let mut stmt = g.db.prepare_cached(
                 "INSERT INTO channel_history (channel, ts_ms, prefix, text) VALUES (?1, ?2, ?3, ?4)",
@@ -165,6 +178,53 @@ impl HistoryStore {
             prefix: prefix.to_string(),
             text: text.to_string(),
         })
+    }
+
+    /// Current name for `channel` after any renames (itself when none).
+    fn resolve(&self, channel: &str) -> String {
+        let map = self.redirects.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(channel)
+            .cloned()
+            .unwrap_or_else(|| channel.to_string())
+    }
+
+    /// Record that `old` is now `new`, so later appends to `old` are stored
+    /// under `new`. In memory only, never blocks on SQLite: callers hold the
+    /// `Shared` lock. Renaming back to `old` drops the redirect.
+    pub fn redirect(&self, old: &str, new: &str) {
+        let mut map = self.redirects.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(new);
+        for target in map.values_mut() {
+            if target.as_str() == old {
+                *target = new.to_string();
+            }
+        }
+        if old != new {
+            map.insert(old.to_string(), new.to_string());
+        }
+    }
+
+    /// Move every row of `old` to `new` in one statement. Row ids, and so
+    /// msgids, are unchanged. Returns the number of rows moved.
+    pub fn rename(&self, old: &str, new: &str) -> Result<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let moved = g.db.execute(
+            "UPDATE channel_history SET channel = ?2 WHERE channel = ?1",
+            params![old, new],
+        )?;
+        if let Some(n) = g.chan_counts.remove(old) {
+            let e = g.chan_counts.entry(new.to_string()).or_insert(0);
+            *e = e.saturating_add(n);
+        }
+        Ok(moved)
+    }
+
+    /// [`Self::rename`] on a blocking pool thread.
+    pub async fn rename_async(self: &Arc<Self>, old: String, new: String) -> Result<usize> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.rename(&old, &new))
+            .await
+            .context("history rename join")?
     }
 
     pub fn latest(&self, channel: &str, limit: usize) -> Result<Vec<HistMsg>> {
@@ -735,6 +795,60 @@ mod tests {
             .is_empty());
         // Pivot arm `_ => None` (MsgId ≤ 0).
         let _ = store.around("#c", HistBound::MsgId(0), 2).unwrap();
+    }
+
+    #[test]
+    fn rename_moves_rows_keeps_ids_and_redirects_late_appends() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("rn.db"), 3).unwrap();
+        let a = store.append("#old", "p", "a").unwrap();
+        let b = store.append("#old", "p", "b").unwrap();
+        store.append("#other", "p", "x").unwrap();
+        store.redirect("#old", "#new");
+        assert_eq!(store.rename("#old", "#new").unwrap(), 2);
+        assert!(store.latest("#old", 10).unwrap().is_empty());
+        let rows = store.latest("#new", 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|h| h.msgid()).collect::<Vec<_>>(),
+            vec![a.msgid(), b.msgid()],
+            "same ids"
+        );
+        assert!(rows.iter().all(|h| h.channel == "#new"));
+        // A late append to the old name is stored under the new one.
+        let late = store.append("#old", "p", "late").unwrap();
+        assert_eq!(late.channel, "#new");
+        // Counts moved too: the per-channel cap (3) still prunes.
+        store.append("#new", "p", "d").unwrap();
+        assert_eq!(store.latest("#new", 10).unwrap().len(), 3);
+        assert_eq!(store.latest("#other", 10).unwrap().len(), 1);
+
+        // Chains flatten; renaming back drops the redirect for that name.
+        store.redirect("#new", "#third");
+        assert_eq!(store.resolve("#old"), "#third");
+        assert_eq!(store.resolve("#new"), "#third");
+        store.redirect("#third", "#old");
+        assert_eq!(store.resolve("#old"), "#old");
+        assert_eq!(store.resolve("#new"), "#old");
+        assert_eq!(store.resolve("#third"), "#old");
+        // Case-only: no self-redirect is kept.
+        store.redirect("#old", "#old");
+        assert_eq!(store.resolve("#old"), "#old");
+        assert_eq!(store.rename("#missing", "#x").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn rename_async_roundtrip() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HistoryStore::open(&dir.path().join("ra.db"), 10).unwrap());
+        store.append("#a", "p", "hi").unwrap();
+        assert_eq!(
+            store
+                .rename_async("#a".into(), "#b".into())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.latest("#b", 5).unwrap().len(), 1);
     }
 
     #[test]

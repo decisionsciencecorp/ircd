@@ -23,8 +23,9 @@ pub(crate) const BASE_CAPS: &[&str] = &[
     "echo-message",
 ];
 
-/// `org`: `[org] enabled` adds `draft/multiline` (docs/protocol.md § Multiline
-/// messages); with org mode off the list is unchanged.
+/// `org`: `[org] enabled` adds `draft/channel-rename` and `draft/multiline`
+/// (docs/protocol.md § Channel rename, § Multiline messages); with org mode
+/// off the list is unchanged.
 pub(crate) fn advertised_caps(has_accounts: bool, has_history: bool, org: bool) -> Vec<String> {
     let mut caps: Vec<String> = BASE_CAPS.iter().map(|s| (*s).to_string()).collect();
     if has_accounts {
@@ -34,6 +35,7 @@ pub(crate) fn advertised_caps(has_accounts: bool, has_history: bool, org: bool) 
         caps.push("draft/chathistory".to_string());
     }
     if org {
+        caps.push(super::rename::CAP.to_string());
         caps.push(super::multiline::cap_token());
     }
     caps
@@ -398,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn org_mode_cap_list_adds_multiline_only() {
+    fn org_mode_cap_list_adds_channel_rename_and_multiline_only() {
         assert_eq!(
             advertised_caps(true, true, true),
             vec![
@@ -411,6 +413,21 @@ mod tests {
                 "echo-message",
                 "sasl=PLAIN",
                 "draft/chathistory",
+                "draft/channel-rename",
+                "draft/multiline=max-bytes=16384,max-lines=200",
+            ]
+        );
+        assert_eq!(
+            advertised_caps(false, false, true),
+            vec![
+                "cap-notify",
+                "message-tags",
+                "server-time",
+                "account-tag",
+                "batch",
+                "away-notify",
+                "echo-message",
+                "draft/channel-rename",
                 "draft/multiline=max-bytes=16384,max-lines=200",
             ]
         );
@@ -424,10 +441,17 @@ mod tests {
         assert_eq!(ack.len(), 2);
         assert!(nak.is_empty());
         assert!(has_cap(&enabled, "draft/multiline"));
+        let (ack, nak) = apply_cap_req("draft/channel-rename", &adv, &mut enabled);
+        assert_eq!(ack, vec!["draft/channel-rename".to_string()]);
+        assert!(nak.is_empty());
+        assert!(has_cap(&enabled, "draft/channel-rename"));
         let adv_off = advertised_caps(true, false, false);
         let (ack, nak) = apply_cap_req("draft/multiline", &adv_off, &mut HashSet::new());
         assert!(ack.is_empty());
         assert_eq!(nak, vec!["draft/multiline".to_string()]);
+        let (ack, nak) = apply_cap_req("draft/channel-rename", &adv_off, &mut HashSet::new());
+        assert!(ack.is_empty());
+        assert_eq!(nak, vec!["draft/channel-rename".to_string()]);
     }
 
     #[tokio::test]

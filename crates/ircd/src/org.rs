@@ -17,7 +17,10 @@
 //! - a channel `PRIVMSG` tagged `+dsc/edit` is relayed and logged but not
 //!   appended to channel history;
 //! - with `session_secret_file` set, SASL PLAIN also accepts an HMAC session
-//!   ticket in place of the password ([`SessionKey`], [`ticket_login`]).
+//!   ticket in place of the password ([`SessionKey`], [`ticket_login`]);
+//! - a channel operator may `RENAME` a channel (IRCv3 `draft/channel-rename`,
+//!   [`check_rename`], [`rename`]); old names stay reserved and redirect
+//!   `JOIN` ([`join_redirect`]).
 //!
 //! Persistence keeps disk I/O off the session path: a hook clones one
 //! channel's snapshot under the `Shared` lock and hands it to a dedicated
@@ -34,7 +37,7 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ircd_core::ascii_casefold;
+use ircd_core::{ascii_casefold, valid_channel_name};
 use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
@@ -48,6 +51,8 @@ pub const EDIT_TAG: &str = "+dsc/edit";
 pub const DELETE_TAG: &str = "+dsc/delete";
 /// `QUIT` / `ERROR` reason when a newer connection of the same account wins.
 pub const TAKEOVER_REASON: &str = "Session replaced by a new connection";
+/// Group direct message channels: never renamed, on either side of a `RENAME`.
+pub const GDM_PREFIX: &str = "#gdm-";
 
 /// Durable account-level channel state. Empty unless org mode is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,9 +110,17 @@ impl PersistedChannel {
 
 type LoadReply = std::result::Result<Vec<PersistedChannel>, String>;
 
+type AliasReply = std::result::Result<Vec<(String, String)>, String>;
+
 enum Op {
     Save(PersistedChannel),
+    /// Channel `old` is now `channel.name`: rows and aliases in one transaction.
+    Rename {
+        old: String,
+        channel: PersistedChannel,
+    },
     Load(SyncSender<LoadReply>),
+    LoadAliases(SyncSender<AliasReply>),
 }
 
 const SCHEMA: &str = "
@@ -131,6 +144,10 @@ CREATE TABLE IF NOT EXISTS org_channel_ban (
     channel TEXT NOT NULL,
     mask TEXT NOT NULL,
     PRIMARY KEY (channel, mask)
+);
+CREATE TABLE IF NOT EXISTS org_channel_alias (
+    old_key TEXT PRIMARY KEY,
+    channel TEXT NOT NULL
 );";
 
 /// Add `org_channel.archived` to a store created before it existed. SQLite has
@@ -212,6 +229,32 @@ impl OrgStore {
         }
     }
 
+    /// Queue a rename: `old`'s rows are replaced by `channel` (whose `name`
+    /// is the new name) and the old name is reserved for it, all in one
+    /// SQLite transaction. Never blocks.
+    pub fn rename(&self, old: &str, channel: PersistedChannel) {
+        let op = Op::Rename {
+            old: old.to_string(),
+            channel,
+        };
+        if !self.send(op) {
+            warn!(path = %self.path.display(), "org store writer stopped; rename not persisted");
+        }
+    }
+
+    /// Reserved old names: `(casefolded old name, current channel name)`, in
+    /// key order. Blocking like [`Self::load`].
+    pub fn load_aliases(&self) -> Result<Vec<(String, String)>> {
+        let (reply_tx, reply_rx) = sync_channel(1);
+        if !self.send(Op::LoadAliases(reply_tx)) {
+            bail!("org store writer stopped");
+        }
+        reply_rx
+            .recv()
+            .context("org store writer stopped")?
+            .map_err(|e| anyhow!("org store load aliases {}: {e}", self.path.display()))
+    }
+
     /// Every persisted channel, in name order. Round-trips through the writer
     /// thread, so it also waits for every earlier [`Self::save`] to land.
     /// Blocking: startup and tests only.
@@ -253,8 +296,16 @@ fn writer_loop(mut db: Connection, rx: Receiver<Op>) {
                     warn!(channel = %ch.name, error = %e, "org store write failed");
                 }
             }
+            Op::Rename { old, channel } => {
+                if let Err(e) = rename_channel(&mut db, &old, &channel) {
+                    warn!(channel = %old, new = %channel.name, error = %e, "org store rename failed");
+                }
+            }
             Op::Load(reply) => {
                 let _ = reply.send(load_channels(&db).map_err(|e| e.to_string()));
+            }
+            Op::LoadAliases(reply) => {
+                let _ = reply.send(load_aliases(&db).map_err(|e| e.to_string()));
             }
         }
     }
@@ -262,6 +313,13 @@ fn writer_loop(mut db: Connection, rx: Receiver<Op>) {
 
 fn save_channel(db: &mut Connection, ch: &PersistedChannel) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
+    write_channel(&tx, ch)?;
+    tx.commit()
+}
+
+/// Replace every row of `ch.name` with `ch`. Runs inside the caller's
+/// transaction.
+fn write_channel(tx: &Connection, ch: &PersistedChannel) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO org_channel (name, topic, mode_n, mode_t, mode_i, archived)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -294,7 +352,46 @@ fn save_channel(db: &mut Connection, ch: &PersistedChannel) -> rusqlite::Result<
             ban.execute(params![ch.name, mask])?;
         }
     }
+    Ok(())
+}
+
+/// One transaction: drop `old`'s rows, write `ch` under its new name, and
+/// update the reserved names exactly as [`Shared::rename_channel`] does in
+/// memory (aliases of `old` follow it, the new name stops being reserved, the
+/// old name becomes reserved for the channel).
+fn rename_channel(db: &mut Connection, old: &str, ch: &PersistedChannel) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    for table in ["org_channel_account", "org_channel_ban"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE channel = ?1"),
+            params![old],
+        )?;
+    }
+    tx.execute("DELETE FROM org_channel WHERE name = ?1", params![old])?;
+    write_channel(&tx, ch)?;
+    tx.execute(
+        "UPDATE org_channel_alias SET channel = ?2 WHERE channel = ?1",
+        params![old, ch.name],
+    )?;
+    tx.execute(
+        "DELETE FROM org_channel_alias WHERE old_key = ?1",
+        params![ascii_casefold(&ch.name)],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO org_channel_alias (old_key, channel) VALUES (?1, ?2)",
+        params![ascii_casefold(old), ch.name],
+    )?;
     tx.commit()
+}
+
+fn load_aliases(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = db.prepare("SELECT old_key, channel FROM org_channel_alias ORDER BY old_key")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn load_channels(db: &Connection) -> rusqlite::Result<Vec<PersistedChannel>> {
@@ -504,6 +601,117 @@ pub fn history_target_visible(
                 && (joined.contains(channel) || ch.accounts.members.contains(account))
         })
         .unwrap_or(false)
+}
+
+/// A `#gdm-…` group direct message channel (ASCII case-insensitive prefix).
+pub fn is_gdm(name: &str) -> bool {
+    name.get(..GDM_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(GDM_PREFIX))
+}
+
+/// One `RENAME <old> <new>` request, as checked by [`check_rename`].
+#[derive(Debug, Clone, Copy)]
+pub struct RenameRequest<'a> {
+    pub conn_id: ClientId,
+    /// IRC operator (`OPER`): may rename like a channel op, but must be on it.
+    pub is_oper: bool,
+    /// The requester's account ([`org_account`]).
+    pub viewer: Option<&'a str>,
+    pub old: &'a str,
+    pub new: &'a str,
+    pub max_channel_length: usize,
+}
+
+/// Why a `RENAME` was refused. Checked in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameError {
+    /// `403`: no channel `old`, or one the requester may not see.
+    NoSuchChannel,
+    /// `442`
+    NotOnChannel,
+    /// `482`
+    NotOperator,
+    /// `FAIL RENAME CANNOT_RENAME`, with the description.
+    CannotRename(&'static str),
+    /// `FAIL RENAME CHANNEL_NAME_IN_USE`
+    InUse,
+}
+
+/// Decide a `RENAME`. Call with the `Shared` lock held and, on `Ok`, apply it
+/// under the same lock with [`rename`].
+pub fn check_rename(g: &Shared, r: &RenameRequest<'_>) -> Result<(), RenameError> {
+    let Some(ch) = g.channel(r.old) else {
+        return Err(RenameError::NoSuchChannel);
+    };
+    let member = ch.members.contains(&r.conn_id);
+    if !member && !visible_to(ch, r.viewer) {
+        return Err(RenameError::NoSuchChannel);
+    }
+    if !member {
+        return Err(RenameError::NotOnChannel);
+    }
+    if !(r.is_oper || ch.is_op(r.conn_id)) {
+        return Err(RenameError::NotOperator);
+    }
+    if is_gdm(r.old) || is_gdm(r.new) {
+        return Err(RenameError::CannotRename(
+            "Group direct message channels cannot be renamed",
+        ));
+    }
+    if ch.archived {
+        return Err(RenameError::CannotRename(
+            "Archived channels cannot be renamed",
+        ));
+    }
+    if !valid_channel_name(r.new, r.max_channel_length) {
+        return Err(RenameError::CannotRename("Invalid channel name"));
+    }
+    if r.new == r.old {
+        return Err(RenameError::CannotRename(
+            "The channel already has that name",
+        ));
+    }
+    if g.rename_target_taken(r.new, r.old) {
+        return Err(RenameError::InUse);
+    }
+    Ok(())
+}
+
+/// Apply a checked rename under the `Shared` lock: move the live channel,
+/// reserve the old name, and queue the store transaction.
+pub fn rename(g: &mut Shared, old: &str, new: &str) -> bool {
+    if !g.rename_channel(old, new) {
+        return false;
+    }
+    if let (Some(store), Some(ch)) = (g.org_store(), g.channel(new)) {
+        store.rename(old, PersistedChannel::from_state(new, ch));
+    }
+    true
+}
+
+/// `JOIN` of a reserved old name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinRedirect {
+    /// The channel is now called this, and the joiner may see it.
+    Renamed(String),
+    /// The joiner may not see the channel: answer `403` as for a free name
+    /// that cannot be created, so the old name is neither leaked nor taken.
+    Hidden,
+}
+
+/// `None` when `chan` exists or was never renamed away; then `JOIN` behaves
+/// as before.
+pub fn join_redirect(g: &Shared, chan: &str, viewer: Option<&str>) -> Option<JoinRedirect> {
+    if g.has_channel(chan) {
+        return None;
+    }
+    let target = g.renamed_to(chan)?;
+    let ch = g.channel(target)?;
+    Some(if visible_to(ch, viewer) {
+        JoinRedirect::Renamed(target.to_string())
+    } else {
+        JoinRedirect::Hidden
+    })
 }
 
 /// Canonical name of the configured account matching `name` (ASCII
@@ -1402,6 +1610,183 @@ mod tests {
         fs::write(&np, b" \n").unwrap();
         let err = format!("{:#}", SessionKey::load(&path).unwrap_err());
         assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn store_rename_moves_rows_and_reserves_names_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("org.sqlite3");
+        let store = OrgStore::open(&path).unwrap();
+        assert!(store.load_aliases().unwrap().is_empty());
+        store.save(sample("#lab"));
+        store.save(PersistedChannel {
+            name: "#other".into(),
+            ..PersistedChannel::default()
+        });
+        let mut renamed = sample("#Lab2");
+        renamed.topic = Some("after".into());
+        store.rename("#lab", renamed.clone());
+        let got = store.load().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], renamed, "all rows under the new name");
+        assert_eq!(got[1].name, "#other");
+        assert_eq!(
+            store.load_aliases().unwrap(),
+            vec![("#lab".to_string(), "#Lab2".to_string())]
+        );
+
+        // Chain, then back to the first name: it is no longer reserved.
+        let mut third = renamed.clone();
+        third.name = "#third".into();
+        store.rename("#Lab2", third.clone());
+        assert_eq!(
+            store.load_aliases().unwrap(),
+            vec![
+                ("#lab".to_string(), "#third".to_string()),
+                ("#lab2".to_string(), "#third".to_string()),
+            ]
+        );
+        let mut back = third.clone();
+        back.name = "#lab".into();
+        store.rename("#third", back.clone());
+        drop(store);
+
+        let store = OrgStore::open(&path).unwrap();
+        let names: Vec<String> = store.load().unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["#lab", "#other"]);
+        assert_eq!(
+            store.load_aliases().unwrap(),
+            vec![
+                ("#lab2".to_string(), "#lab".to_string()),
+                ("#third".to_string(), "#lab".to_string()),
+            ]
+        );
+        assert_eq!(store.load().unwrap()[0], back);
+    }
+
+    #[test]
+    fn closed_store_drops_rename_and_alias_load_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = OrgStore::open(&dir.path().join("org.sqlite3")).unwrap();
+        store.tx.get_mut().unwrap().take();
+        store.rename("#a", sample("#b")); // logged, not panicking
+        let err = store.load_aliases().unwrap_err().to_string();
+        assert!(err.contains("stopped"), "{err}");
+    }
+
+    #[test]
+    fn gdm_prefix_is_case_insensitive_and_boundary_safe() {
+        assert!(is_gdm("#gdm-abc"));
+        assert!(is_gdm("#GDM-x"));
+        assert!(!is_gdm("#gdm"));
+        assert!(!is_gdm("#gdmx-a"));
+        assert!(!is_gdm("#gd\u{e9}-x"), "multi-byte char at the cut");
+        assert!(!is_gdm(""));
+    }
+
+    fn req<'a>(conn_id: ClientId, old: &'a str, new: &'a str) -> RenameRequest<'a> {
+        RenameRequest {
+            conn_id,
+            is_oper: false,
+            viewer: Some("alice"),
+            old,
+            new,
+            max_channel_length: 50,
+        }
+    }
+
+    #[test]
+    fn check_rename_order_and_rules() {
+        let mut s = Shared::new(org_cfg(), None);
+        {
+            let ch = s.channel_or_default("#lab".into());
+            ch.members.extend([1, 2]);
+            ch.ops.insert(1);
+        }
+        s.channel_or_default("#secret".into()).mode_i = true;
+        s.channel_or_default("#taken".into());
+        {
+            let gdm = s.channel_or_default("#gdm-ab".into());
+            gdm.members.insert(1);
+            gdm.ops.insert(1);
+        }
+        {
+            let arch = s.channel_or_default("#arch".into());
+            arch.members.insert(1);
+            arch.ops.insert(1);
+            arch.archived = true;
+        }
+
+        use RenameError::*;
+        fn check(s: &Shared, r: RenameRequest<'_>) -> Result<(), RenameError> {
+            check_rename(s, &r)
+        }
+        assert_eq!(check(&s, req(1, "#none", "#x")), Err(NoSuchChannel));
+        assert_eq!(check(&s, req(1, "#secret", "#x")), Err(NoSuchChannel), "hidden");
+        assert_eq!(check(&s, req(1, "#taken", "#x")), Err(NotOnChannel));
+        assert_eq!(check(&s, req(2, "#lab", "#x")), Err(NotOperator));
+        let mut oper = req(2, "#lab", "#x");
+        oper.is_oper = true;
+        assert_eq!(check(&s, oper), Ok(()), "IRC operator on the channel");
+        assert!(matches!(check(&s, req(1, "#gdm-ab", "#x")), Err(CannotRename(_))));
+        assert!(matches!(check(&s, req(1, "#lab", "#GDM-x")), Err(CannotRename(_))));
+        assert!(matches!(check(&s, req(1, "#arch", "#x")), Err(CannotRename(_))));
+        assert!(matches!(check(&s, req(1, "#lab", "nohash")), Err(CannotRename(_))));
+        assert!(matches!(check(&s, req(1, "#lab", "#a b")), Err(CannotRename(_))));
+        let mut short = req(1, "#lab", "#toolong");
+        short.max_channel_length = 4;
+        assert!(matches!(check(&s, short), Err(CannotRename(_))));
+        assert!(matches!(check(&s, req(1, "#lab", "#lab")), Err(CannotRename(_))));
+        assert_eq!(check(&s, req(1, "#lab", "#TAKEN")), Err(InUse));
+        assert_eq!(check(&s, req(1, "#lab", "#LAB")), Ok(()), "case-only");
+        assert_eq!(check(&s, req(1, "#lab", "#new")), Ok(()));
+    }
+
+    #[test]
+    fn rename_persists_and_join_redirect_hides_from_outsiders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(OrgStore::open(&dir.path().join("org.sqlite3")).unwrap());
+        let mut s = Shared::new(org_cfg(), None);
+        s.set_org_store(Some(Arc::clone(&store))).unwrap();
+        {
+            let ch = s.channel_or_default("#lab".into());
+            ch.topic = Some("t".into());
+            ch.accounts.members.insert("alice".into());
+        }
+        persist(&s, "#lab");
+        assert!(!rename(&mut s, "#none", "#x"));
+        assert!(rename(&mut s, "#lab", "#new"));
+        let got = store.load().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "#new");
+        assert_eq!(got[0].topic.as_deref(), Some("t"));
+        assert_eq!(
+            store.load_aliases().unwrap(),
+            vec![("#lab".to_string(), "#new".to_string())]
+        );
+
+        assert_eq!(join_redirect(&s, "#new", Some("bob")), None, "exists");
+        assert_eq!(join_redirect(&s, "#free", Some("bob")), None, "never used");
+        assert_eq!(
+            join_redirect(&s, "#LAB", Some("bob")),
+            Some(JoinRedirect::Renamed("#new".into()))
+        );
+        s.channel_mut("#new").unwrap().mode_i = true;
+        assert_eq!(join_redirect(&s, "#lab", Some("bob")), Some(JoinRedirect::Hidden));
+        assert_eq!(
+            join_redirect(&s, "#lab", Some("alice")),
+            Some(JoinRedirect::Renamed("#new".into())),
+            "member account sees it"
+        );
+        // A reserved name whose channel is gone (never in practice) is free.
+        s.remove_channel("#new");
+        assert_eq!(join_redirect(&s, "#lab", Some("alice")), None);
+
+        // Reload: aliases come back with the channels.
+        let mut s2 = Shared::new(org_cfg(), None);
+        s2.set_org_store(Some(Arc::clone(&store))).unwrap();
+        assert_eq!(s2.renamed_to("#lab"), Some("#new"));
+        assert!(s2.has_channel("#new"));
     }
 
     #[test]

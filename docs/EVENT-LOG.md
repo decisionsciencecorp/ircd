@@ -47,13 +47,13 @@ Every record has exactly these fields in v1. All are always present, in message 
 | `v` | number | Record format version. `1` for everything in this document. |
 | `ts` | string | Time the daemon accepted the message. RFC3339 UTC, millisecond precision, `Z` suffix: `2026-12-28T15:04:05.123Z`. This is the exact output of `ircd_core::tags::unix_ms_to_rfc3339`, the same formatter that produces the IRCv3 `time=` tag and history timestamps. |
 | `msgid` | string | Message id. See [3.1](#31-msgid). |
-| `command` | string | `"PRIVMSG"`, `"NOTICE"`, or `"TAGMSG"` for messages; `"JOIN"`, `"PART"`, or `"KICK"` for membership records ([4.1](#41-membership-records)); `"ARCHIVE"` or `"UNARCHIVE"` for org-mode archive records ([4.2](#42-archive-records)); `"OP"` or `"DEOP"` for org-mode operator records ([4.3](#43-operator-records)). Upper case. |
-| `prefix` | string | Prefix of the client that acted, as the daemon puts it on the wire, without the leading `:`. Form `nick!user@host`. For messages, `JOIN`, and `PART` this is the sender / member. For `KICK` it is the **kicker**. For `ARCHIVE` / `UNARCHIVE` and `OP` / `DEOP` it is the operator who set the mode. |
-| `account` | string or `null` | Messages: SASL account name of the sender, `null` when the sender did not authenticate. Recorded for all three message commands, including `NOTICE` (which today does not carry the `account` tag on the wire). Membership records: the account **whose membership changed** (the joiner, the leaver, the kicked account), never `null`. Archive records: the **operator** who set `+A` / `-A`, never `null`. Never the empty string. |
-| `target_account` | string or `null` | SASL account of the **recipient connection** for nick-target `PRIVMSG`, `NOTICE`, and `TAGMSG`, read under the same state lock that resolves the nick to a connection. In [org mode](#12-org-mode-offline-messages-edits-and-deletes), a `PRIVMSG` or `TAGMSG` to a configured account that is **offline** records that account (canonical spelling from `[[accounts]]`). `null` when the recipient did not authenticate, for every channel target, and for every membership, archive, and operator record. Never the empty string. |
-| `target` | string | Channel name or nick exactly as the sender wrote it. Not case-folded. Compare with ASCII case-folding (`CASEMAPPING=ascii`). A target starting with `#` is a channel; anything else is a nick. Membership and archive records: the channel. |
-| `text` | string | Message text: the final parameter, without the leading `:`. For an org-mode multiline message, the combined value with lines joined by `\n` ([section 13](#13-org-mode-multiline-messages)). Always `""` for `TAGMSG`, even if the client sent a trailing parameter. Always `""` for membership and archive records (no part or kick reason). |
-| `tags` | object | Client-only tags the sender attached. See [3.2](#32-tags). `{}` when there are none. Always `{}` for membership and archive records. |
+| `command` | string | `"PRIVMSG"`, `"NOTICE"`, or `"TAGMSG"` for messages; `"JOIN"`, `"PART"`, or `"KICK"` for membership records ([4.1](#41-membership-records)); `"ARCHIVE"` or `"UNARCHIVE"` for org-mode archive records ([4.2](#42-archive-records)); `"OP"` or `"DEOP"` for org-mode operator records ([4.3](#43-operator-records)); `"RENAME"` for org-mode rename records ([4.4](#44-rename-records)). Upper case. |
+| `prefix` | string | Prefix of the client that acted, as the daemon puts it on the wire, without the leading `:`. Form `nick!user@host`. For messages, `JOIN`, and `PART` this is the sender / member. For `KICK` it is the **kicker**. For `ARCHIVE` / `UNARCHIVE` and `OP` / `DEOP` it is the operator who set the mode. For `RENAME` it is the operator who renamed the channel. |
+| `account` | string or `null` | Messages: SASL account name of the sender, `null` when the sender did not authenticate. Recorded for all three message commands, including `NOTICE` (which today does not carry the `account` tag on the wire). Membership records: the account **whose membership changed** (the joiner, the leaver, the kicked account), never `null`. Archive records: the **operator** who set `+A` / `-A`, never `null`. Rename records: the **operator** who renamed the channel, never `null`. Never the empty string. |
+| `target_account` | string or `null` | SASL account of the **recipient connection** for nick-target `PRIVMSG`, `NOTICE`, and `TAGMSG`, read under the same state lock that resolves the nick to a connection. In [org mode](#12-org-mode-offline-messages-edits-and-deletes), a `PRIVMSG` or `TAGMSG` to a configured account that is **offline** records that account (canonical spelling from `[[accounts]]`). `null` when the recipient did not authenticate, for every channel target, and for every membership, archive, operator, and rename record. Never the empty string. |
+| `target` | string | Channel name or nick exactly as the sender wrote it. Not case-folded. Compare with ASCII case-folding (`CASEMAPPING=ascii`). A target starting with `#` is a channel; anything else is a nick. Membership and archive records: the channel. Rename records: the channel's **old** name. |
+| `text` | string | Message text: the final parameter, without the leading `:`. For an org-mode multiline message, the combined value with lines joined by `\n` ([section 13](#13-org-mode-multiline-messages)). Always `""` for `TAGMSG`, even if the client sent a trailing parameter. Always `""` for membership and archive records (no part or kick reason). Rename records: the channel's **new** name (no reason). |
+| `tags` | object | Client-only tags the sender attached. See [3.2](#32-tags). `{}` when there are none. Always `{}` for membership, archive, and rename records. |
 
 `v` is not in the card's field list. It is included because the sidecar contract says to ignore unknown fields; a version number is the one field a sidecar can use to refuse a format it does not understand instead of misreading it.
 
@@ -136,6 +136,7 @@ A history sidecar needs to know which **accounts** were in a channel, and when, 
 - Failed or no-op attempts: `403`, `405`, `471`, `473`, `474`, a `JOIN` to a channel the client is already in, a `PART` answered with `442`, a `KICK` answered with `441` or `482`.
 - `QUIT`, disconnect (EOF, timeout, flood, error), and `KILL`. These end a **connection**, not an account's membership. Membership is durable across disconnects: an account stays a member of a channel, as far as the log is concerned, until a `PART` or `KICK` record for that account and channel. A later `JOIN` by the same account is a repeat and changes nothing.
 - `NICK` changes, channel mode changes (except `+A` / `-A`, [4.2](#42-archive-records), and `+o` / `-o`, [4.3](#43-operator-records)), `INVITE`, and channel removal when the last member leaves.
+- Org mode channel renames. They write one `RENAME` record ([4.4](#44-rename-records)), never `PART` / `JOIN`, even for clients shown the fallback lines.
 - Org mode's replacement of an older connection by a newer one of the same account. It ends a connection, like `QUIT`.
 
 Membership records change no wire output. Clients see the same `JOIN`, `PART`, and `KICK` lines with or without the log.
@@ -170,10 +171,31 @@ Org mode only. A sidecar that limits some actions to channel operators learns wh
 
 `target` is the channel, `text` is `""`, `tags` is `{}`, `target_account` is `null`, and `msgid` is a `dse` id. These records change no one's membership. A `MODE` that leaves the status as it was, or fails, writes nothing. After a `PART` or `KICK` the account is no longer a member; if it rejoins, the new `JOIN` record states its status again.
 
+### 4.4 Rename records
+
+Org mode only ([protocol.md § Channel rename](protocol.md#channel-rename)). A channel op renames a channel with `RENAME <old> <new>`.
+
+| Command | Written when | `account` | `target` | `text` | `prefix` |
+|---------|--------------|-----------|----------|--------|----------|
+| `RENAME` | A `RENAME` succeeds. | The **operator** who renamed it | The **old** name | The **new** name | The operator |
+
+`target_account` is `null`, `tags` is `{}`, and `msgid` is a `dse` id. Capable clients see the same `msgid` (and `time`) on their `RENAME` line when they have `message-tags`. The rename reason is not recorded. These records change no one's membership; `account` names who acted.
+
+Exactly one record is written per rename. Nothing is written for a refused `RENAME` (`403`, `442`, `461`, `482`, any `FAIL RENAME`), for a `JOIN` of an old name (`FAIL JOIN CHANNEL_RENAMED`, `470`, `403`), or for the `PART` / `JOIN` lines that clients without the capability are shown. Those lines are display only, and every member stays a member.
+
+**Ordering.** The record is queued while the daemon holds the lock that renames the channel. Every record for the channel before it in the file names the old name, and every record after it names the new name. The one exception is the same race as in [4.1](#41-membership-records): a message accepted just before the rename may be written just after the record, still naming the old name. Its SQLite row is moved to the new name anyway. A sidecar should therefore treat the old name as an alias of the channel after the record, not as a channel that ended.
+
+**Folding renames (sidecar).** Keep a map from channel name (ASCII case-folded) to a stable channel identity. On `RENAME`, point the new name at the identity of `target` and keep the old name pointing at it too: the daemon reserves old names for good, so no other channel will ever use one. A later `RENAME` back to an earlier name is the same channel again. Membership, authorization (rule 11), and edit/delete matching (rule 14) all follow the identity, not the name.
+
+```json
+{"v":1,"ts":"2026-12-29T11:00:00.000Z","msgid":"dse-1798470000000-40","command":"RENAME","prefix":"alice!alice@dsc.local","account":"alice","target_account":null,"target":"#boaring","text":"#boring","tags":{}}
+```
+
 ## 5. Events that are not written
 
 - Connection events and the membership cases excluded in [4.1](#41-membership-records): `QUIT`, `KILL`, connect, disconnect, and `JOIN` / `PART` / `KICK` of clients without a SASL account or that failed.
 - `NICK`, `MODE` (other than org-mode `+A` / `-A` and `+o` / `-o`), `TOPIC`, `INVITE`, `AWAY`.
+- The `PART` / `JOIN` fallback lines a client without `draft/channel-rename` is shown for a rename, and `JOIN` redirects of an old channel name (org mode, [4.4](#44-rename-records)).
 - Operator commands, registration, `CAP`, `AUTHENTICATE`, `PING`/`PONG`, and every other command not listed in [section 4](#4-events-that-are-written).
 - Server-generated messages: numerics, server notices, history playback batches, the `301` away auto-reply.
 - Rejected or dropped messages (see section 4).
@@ -322,7 +344,7 @@ The two stores are independent and both may be on.
 
 | | `[history]` SQLite | `[event_log]` NDJSON |
 |---|---|---|
-| Stores | Channel `PRIVMSG` only | Channel and nick `PRIVMSG`, `NOTICE`, `TAGMSG`; account `JOIN` / `PART` / `KICK`; org `ARCHIVE` / `UNARCHIVE`, `OP` / `DEOP` |
+| Stores | Channel `PRIVMSG` only | Channel and nick `PRIVMSG`, `NOTICE`, `TAGMSG`; account `JOIN` / `PART` / `KICK`; org `ARCHIVE` / `UNARCHIVE`, `OP` / `DEOP`, `RENAME` |
 | Client tags | Not stored | Stored (`tags`) |
 | Readers | The daemon (`CHATHISTORY`, JOIN replay) | Sidecars only |
 | Retention | `max_per_channel`, `max_total_rows` | None in v1 |
@@ -335,6 +357,7 @@ The two stores are independent and both may be on.
 - In org mode a channel `PRIVMSG` tagged `+dsc/edit` is **not** appended to SQLite; it is logged with a `dse` msgid ([section 12](#12-org-mode-offline-messages-edits-and-deletes)).
 - `CHATHISTORY` does not read the log and cannot resolve a `dse` msgid. DMs, notices, and tag-only messages remain unavailable through `CHATHISTORY`. Serving them to clients is a sidecar's job, not the daemon's.
 - `[history] enabled = false` with `[event_log] enabled = true` is valid. Every record then has a `dse` msgid.
+- An org-mode `RENAME` moves the channel's SQLite rows to the new name and keeps their ids. A `dsc` msgid written under the old name stays valid. `CHATHISTORY` serves it under the new name.
 
 ## 11. Sidecar contract
 
@@ -353,9 +376,9 @@ A sidecar that reads the event log:
 11. **Authorizes by account, never by nick.** Nicks are not bound to accounts; anyone can take a nick after its owner leaves. Serve a stored record only to a client authenticated (to the sidecar) as an account the record names:
     - **Direct message** (nick `target`): the sender `account` or the recipient `target_account`. A side whose account is `null` was not logged in and cannot be authorized later for that message.
     - **Channel message** (`#` `target`): an account that was a member of that channel when the message was written, per the membership records before it in file order.
-12. **Tracks membership from records, not connections.** Fold `JOIN`, `PART`, and `KICK` records into a per-channel set of accounts (compare channel names with ASCII case-folding). `JOIN` adds `account`; `PART` and `KICK` remove `account` (for `KICK` that is the kicked account, not the `prefix`). A repeat `JOIN` is a no-op. There are no `QUIT` or disconnect records: an account stays a member until a `PART` or `KICK` (section 4.1). Apply the ordering caveat in 4.1 at join and part boundaries. `ARCHIVE` / `UNARCHIVE` (4.2) and `OP` / `DEOP` (4.3) are not membership changes; never add or remove their `account`.
+12. **Tracks membership from records, not connections.** Fold `JOIN`, `PART`, and `KICK` records into a per-channel set of accounts (compare channel names with ASCII case-folding). `JOIN` adds `account`; `PART` and `KICK` remove `account` (for `KICK` that is the kicked account, not the `prefix`). A repeat `JOIN` is a no-op. There are no `QUIT` or disconnect records: an account stays a member until a `PART` or `KICK` (section 4.1). Apply the ordering caveat in 4.1 at join and part boundaries. `ARCHIVE` / `UNARCHIVE` (4.2), `OP` / `DEOP` (4.3), and `RENAME` (4.4) are not membership changes; never add or remove their `account`. In org mode, key the set by channel identity and fold `RENAME` records into it (4.4), so a rename keeps the members.
 13. **Ignores unknown `command` values.** Process the commands it knows and skip the rest, so a later card can add record kinds without breaking it.
-14. **Enforces edit and delete authorship.** The daemon routes `+dsc/edit` and `+dsc/delete` without checking who wrote the original ([section 12](#12-org-mode-offline-messages-edits-and-deletes)). Apply one only when its `account` is non-`null` and equals the `account` of the record whose `msgid` it names, and that record's `target` matches (ASCII case-insensitively for channels). Ignore the rest.
+14. **Enforces edit and delete authorship.** The daemon routes `+dsc/edit` and `+dsc/delete` without checking who wrote the original ([section 12](#12-org-mode-offline-messages-edits-and-deletes)). Apply one only when its `account` is non-`null` and equals the `account` of the record whose `msgid` it names, and that record's `target` matches (ASCII case-insensitively for channels, and through any `RENAME` between them, 4.4). Ignore the rest.
 
 The log is the only interface. A sidecar must not depend on daemon internals, the SQLite schema, or process memory.
 
@@ -390,6 +413,8 @@ A sidecar that serves history should present the latest authorized edit in place
 **Membership.** Org mode keeps channel membership by account, and so does the log ([section 4.1](#41-membership-records)): `JOIN` adds, `PART` and `KICK` remove, disconnects change nothing. The two agree. A `KICK` of an offline account is the same record as any other `KICK`. An `INVITE` is not a membership record.
 
 **Archived channels.** `ARCHIVE` / `UNARCHIVE` records ([section 4.2](#42-archive-records)) mark when a channel became read-only and when it stopped. History written before stays authorized exactly as before; a sidecar should keep serving it.
+
+**Renamed channels.** A `RENAME` record ([section 4.4](#44-rename-records)) says that `target` is now called `text`. Records before it name the old name. Membership, history, and edits carry over. An archived channel cannot be renamed, and neither can a `#gdm-…` channel.
 
 ## 13. Org mode: multiline messages
 

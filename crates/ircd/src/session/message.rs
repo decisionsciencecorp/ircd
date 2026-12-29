@@ -160,6 +160,37 @@ pub(super) fn log_archive(
     log_membership(log, command, prefix, op_account, channel)
 }
 
+/// Org mode `RENAME <old> <new>`: one `RENAME` record. `account` is the
+/// **operator** who renamed it, `target` the old name, `text` the new name,
+/// `target_account` `null`. Call under the `Shared` lock, right after the
+/// rename, so the record sits between the channel's messages in order.
+/// Returns the record's `(msgid, ts_ms)`, which the wire line carries too;
+/// `None` (nothing written) when the log is off or there is no account.
+pub(super) fn log_rename(
+    log: Option<&EventLog>,
+    prefix: &str,
+    op_account: Option<&str>,
+    old: &str,
+    new: &str,
+) -> Option<(String, i64)> {
+    let (Some(log), Some(account)) = (log, op_account.filter(|a| !a.is_empty())) else {
+        return None;
+    };
+    let (msgid, ts_ms) = log.next_dse();
+    log.write(&EventRecord {
+        ts_ms,
+        msgid: &msgid,
+        command: "RENAME",
+        prefix,
+        account: Some(account),
+        target_account: None,
+        target: old,
+        text: new,
+        tags: &BTreeMap::new(),
+    });
+    Some((msgid, ts_ms))
+}
+
 /// SASL success while already in channels: one `JOIN` record per channel, in
 /// name order. Call only on the transition from unauthenticated to
 /// authenticated. Returns the number of records queued.
@@ -446,6 +477,31 @@ mod tests {
             assert_eq!(rec["account"], "bob", "member's account: {rec}");
             assert!(rec["target_account"].is_null(), "{rec}");
         }
+    }
+
+    #[test]
+    fn rename_record_names_operator_old_and_new() {
+        assert_eq!(log_rename(None, "op!o@h", Some("carol"), "#a", "#b"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d").join("events.ndjson");
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(log_rename(Some(&log), "op!o@h", None, "#a", "#b"), None);
+        assert_eq!(log_rename(Some(&log), "op!o@h", Some(""), "#a", "#b"), None);
+        let (id, ts) = log_rename(Some(&log), "op!o@h", Some("carol"), "#a", "#b").unwrap();
+        assert!(id.starts_with("dse-"), "{id}");
+        drop(log);
+        let recs = read_records(&path);
+        assert_eq!(recs.len(), 1);
+        let rec = &recs[0];
+        assert_eq!(rec["command"], "RENAME");
+        assert_eq!(rec["prefix"], "op!o@h");
+        assert_eq!(rec["account"], "carol");
+        assert!(rec["target_account"].is_null());
+        assert_eq!(rec["target"], "#a");
+        assert_eq!(rec["text"], "#b");
+        assert_eq!(rec["msgid"], id.as_str());
+        assert_eq!(rec["ts"], unix_ms_to_rfc3339(ts));
+        assert!(rec["tags"].as_object().unwrap().is_empty());
     }
 
     #[test]

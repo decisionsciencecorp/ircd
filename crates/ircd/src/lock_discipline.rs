@@ -63,6 +63,7 @@ mod tests {
             ("session/mod.rs", include_str!("session/mod.rs")),
             ("session/cap.rs", include_str!("session/cap.rs")),
             ("session/register.rs", include_str!("session/register.rs")),
+            ("session/rename.rs", include_str!("session/rename.rs")),
         ] {
             let bad = find_lock_across_await(src);
             assert!(

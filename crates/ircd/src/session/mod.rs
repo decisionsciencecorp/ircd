@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,12 +26,13 @@ mod io;
 mod message;
 mod multiline;
 mod register;
+mod rename;
 
 use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
 use io::{read_line_outcome, session_deadline_at, sleep_until_deadline, IoEvent, LineOutcome};
 use message::{
     channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_joins_on_auth,
-    log_join, log_membership, log_op, relay_client_tags, Accepted,
+    log_join, log_membership, log_op, log_rename, relay_client_tags, Accepted,
 };
 use multiline::{Batches, Step};
 use register::{register_step, RegInput, RegStep};
@@ -127,10 +129,16 @@ where
     let has_accounts = !cfg.accounts.is_empty();
     // Ads follow a live store, not cfg.history.enabled alone (open-fail → no ads).
     // Event log (docs/EVENT-LOG.md) is fixed at startup; `None` = log off.
-    let (has_history, event_log) = {
+    let (has_history, event_log, rename_seq) = {
         let g = shared.lock().await;
-        (g.history_store().is_some(), g.event_log())
+        (
+            g.history_store().is_some(),
+            g.event_log(),
+            g.rename_counter(),
+        )
     };
+    // Org mode: renames seen so far; a change resyncs `channels` below.
+    let mut seen_renames = rename_seq.load(Ordering::Relaxed);
     // `[org] enabled` (crate::org). Off: every org hook below is a no-op.
     let org_on = cfg.org.enabled;
     let cap_list = advertised_caps(has_accounts, has_history, org_on);
@@ -168,6 +176,29 @@ where
                         let out = multiline::adapt(raw_line.as_ref(), &enabled_caps, None);
                         writer.write_all(out.as_bytes()).await?;
                         continue;
+                    }
+                    // Org mode: a channel rename, rendered for this client's
+                    // caps (`RENAME`, or the PART / JOIN fallback).
+                    if org_on {
+                        if let Some(r) = rename::parse_bus(raw_line.as_ref()) {
+                            let me = rename::Recipient {
+                                server_name,
+                                nick: nick.as_deref().unwrap_or("*"),
+                                user: user.as_deref().unwrap_or("user"),
+                                max_line_bytes: cfg.limits.max_line_bytes,
+                            };
+                            rename::deliver(
+                                &mut writer,
+                                raw_line.as_ref(),
+                                &r,
+                                &enabled_caps,
+                                &shared,
+                                &me,
+                                &mut channels,
+                            )
+                            .await?;
+                            continue;
+                        }
                     }
                     let line = adapt_bus_line(raw_line.as_ref(), &enabled_caps);
                     writer.write_all(line.as_bytes()).await?;
@@ -293,6 +324,21 @@ where
             (msg, None)
         };
         let ml = ml_ready.as_ref();
+        // Org mode: a channel was renamed since the last line. The `RENAME`
+        // outbox entry normally updated `channels` already; resync from the
+        // shared state in case a full outbox dropped it.
+        if org_on && registered {
+            let seq = rename_seq.load(Ordering::Relaxed);
+            if seq != seen_renames {
+                seen_renames = seq;
+                channels = shared
+                    .lock()
+                    .await
+                    .channels_containing(conn_id)
+                    .into_iter()
+                    .collect();
+            }
+        }
         let cmd = Command::from_raw(&msg);
         let _lane = cmd.lane();
 
@@ -856,6 +902,69 @@ where
                                     .await?;
                                 continue;
                             }
+                            // Org mode: a reserved old name of a renamed channel
+                            // never creates a channel (docs/protocol.md § Channel rename).
+                            let redirected: String;
+                            let chan = if org_on {
+                                let viewer = crate::org::org_account(org_on, account.as_deref());
+                                let redirect = {
+                                    let g = shared.lock().await;
+                                    crate::org::join_redirect(&g, chan, viewer)
+                                };
+                                match redirect {
+                                    None => chan,
+                                    Some(crate::org::JoinRedirect::Hidden) => {
+                                        writer
+                                            .write_all(
+                                                numeric(
+                                                    server_name,
+                                                    403,
+                                                    nick_s,
+                                                    &[chan, "No such channel"],
+                                                )
+                                                .as_bytes(),
+                                            )
+                                            .await?;
+                                        continue;
+                                    }
+                                    Some(crate::org::JoinRedirect::Renamed(new))
+                                        if has_cap(&enabled_caps, rename::CAP) =>
+                                    {
+                                        writer
+                                            .write_all(
+                                                rename::fail(
+                                                    server_name,
+                                                    "JOIN",
+                                                    "CHANNEL_RENAMED",
+                                                    chan,
+                                                    &new,
+                                                    rename::RENAMED_TEXT,
+                                                )
+                                                .as_bytes(),
+                                            )
+                                            .await?;
+                                        continue;
+                                    }
+                                    Some(crate::org::JoinRedirect::Renamed(new)) => {
+                                        // Without the cap: 470, then join the new name.
+                                        writer
+                                            .write_all(
+                                                numeric(
+                                                    server_name,
+                                                    470,
+                                                    nick_s,
+                                                    &[chan, new.as_str(), rename::RENAMED_TEXT],
+                                                )
+                                                .as_bytes(),
+                                            )
+                                            .await?;
+                                        redirected = new;
+                                        redirected.as_str()
+                                    }
+                                }
+                            } else {
+                                chan
+                            };
                             // Client-local channel quota (checked before taking the lock for create).
                             if !channels.contains(chan)
                                 && channels.len() >= cfg.limits.max_channels_per_client
@@ -2980,6 +3089,149 @@ where
                         let line = format!(":{prefix} WALLOPS :{body}\r\n");
                         let opers = { shared.lock().await.oper_ids() };
                         let _ = shared.lock().await.fanout_ids(&opers, &line);
+                        continue;
+                    }
+
+                    // Org mode: IRCv3 `draft/channel-rename` (docs/protocol.md
+                    // § Channel rename). With org mode off, `RENAME` is `421`.
+                    Command::Unknown { verb } if org_on && verb.eq_ignore_ascii_case("RENAME") => {
+                        let (Some(old), Some(new)) = (msg.params.first(), msg.params.get(1)) else {
+                            writer
+                                .write_all(
+                                    numeric(
+                                        server_name,
+                                        461,
+                                        nick_s,
+                                        &["RENAME", "Not enough parameters"],
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await?;
+                            continue;
+                        };
+                        let reason = msg.params.get(2).map(String::as_str).unwrap_or("");
+                        let bad_reason = if field_has_control(reason) {
+                            Some("Invalid reason")
+                        } else if reason.len() > cfg.limits.max_topic_bytes {
+                            Some("Reason too long")
+                        } else {
+                            None
+                        };
+                        let request = crate::org::RenameRequest {
+                            conn_id,
+                            is_oper,
+                            viewer: crate::org::org_account(org_on, account.as_deref()),
+                            old: old.as_str(),
+                            new: new.as_str(),
+                            max_channel_length: cfg.server.max_channel_length,
+                        };
+                        let r = rename::Rename {
+                            old: old.clone(),
+                            new: new.clone(),
+                            reason: reason.to_string(),
+                        };
+                        // One lock: check, move the channel, reserve the old
+                        // name, queue the store transaction, log the record,
+                        // and snapshot the other members' outboxes.
+                        let outcome = {
+                            let mut g = shared.lock().await;
+                            let checked = crate::org::check_rename(&g, &request);
+                            match (checked, bad_reason) {
+                                (Err(e), _) => Err(e),
+                                (Ok(()), Some(why)) => {
+                                    Err(crate::org::RenameError::CannotRename(why))
+                                }
+                                (Ok(()), None) => {
+                                    let ids = g.channel_member_ids(old, conn_id);
+                                    let senders = g.clone_outboxes_for(&ids);
+                                    crate::org::rename(&mut g, old, new);
+                                    let hist = g.history_store();
+                                    if let Some(h) = hist.as_deref() {
+                                        h.redirect(old, new);
+                                    }
+                                    let stamp = log_rename(
+                                        event_log.as_deref(),
+                                        &prefix,
+                                        account.as_deref(),
+                                        old,
+                                        new,
+                                    );
+                                    Ok((senders, hist, rename::bus_line(&prefix, &r, stamp)))
+                                }
+                            }
+                        };
+                        let (senders, hist, line) = match outcome {
+                            Ok(done) => done,
+                            Err(e) => {
+                                use crate::org::RenameError;
+                                let out = match e {
+                                    RenameError::NoSuchChannel => numeric(
+                                        server_name,
+                                        403,
+                                        nick_s,
+                                        &[old.as_str(), "No such channel"],
+                                    ),
+                                    RenameError::NotOnChannel => numeric(
+                                        server_name,
+                                        442,
+                                        nick_s,
+                                        &[old.as_str(), "You're not on that channel"],
+                                    ),
+                                    RenameError::NotOperator => numeric(
+                                        server_name,
+                                        482,
+                                        nick_s,
+                                        &[old.as_str(), "You're not channel operator"],
+                                    ),
+                                    RenameError::CannotRename(why) => rename::fail(
+                                        server_name,
+                                        "RENAME",
+                                        "CANNOT_RENAME",
+                                        old,
+                                        new,
+                                        why,
+                                    ),
+                                    RenameError::InUse => rename::fail(
+                                        server_name,
+                                        "RENAME",
+                                        "CHANNEL_NAME_IN_USE",
+                                        old,
+                                        new,
+                                        "The channel name is already taken",
+                                    ),
+                                };
+                                writer.write_all(out.as_bytes()).await?;
+                                continue;
+                            }
+                        };
+                        // Move history rows before anyone learns the new name,
+                        // so CHATHISTORY on it already finds them.
+                        if let Some(h) = hist {
+                            if let Err(e) = h.rename_async(old.clone(), new.clone()).await {
+                                tracing::warn!(old = %old, new = %new, error = %e, "history rename failed");
+                            }
+                        }
+                        let payload: std::sync::Arc<str> = std::sync::Arc::from(line.as_str());
+                        for tx in senders {
+                            let _ = tx.try_send(std::sync::Arc::clone(&payload));
+                        }
+                        let me = rename::Recipient {
+                            server_name,
+                            nick: nick_s,
+                            user: user_s,
+                            max_line_bytes: cfg.limits.max_line_bytes,
+                        };
+                        rename::deliver(
+                            &mut writer,
+                            &line,
+                            &r,
+                            &enabled_caps,
+                            &shared,
+                            &me,
+                            &mut channels,
+                        )
+                        .await?;
+                        info!(%old, %new, by = %nick_s, "channel renamed");
                         continue;
                     }
 

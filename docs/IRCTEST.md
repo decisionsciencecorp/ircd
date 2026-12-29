@@ -74,6 +74,8 @@ The controller raises `NotImplementedByController`, or simply does not claim the
 
 `draft/multiline` is advertised **only in org mode**, which the irctest controller does not enable, so it is not in the controller's capability set. It is covered in-tree by `multiline_e2e`.
 
+`draft/channel-rename` is likewise org-mode only and not in the controller's capability set. It is covered in-tree by `rename_e2e`.
+
 ## What the controller tells irctest
 
 `DscIrcdController.capabilities` in `tools/irctest/dsc_ircd.py` declares the base set the binary advertises, using irctest's `Capabilities` enum:
