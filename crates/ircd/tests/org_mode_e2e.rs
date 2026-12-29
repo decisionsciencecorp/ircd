@@ -726,8 +726,8 @@ async fn offline_kick_removes_member_account_and_op() {
     assert_eq!(lab.accounts.members, set(&["alice", "carol"]));
     assert_eq!(lab.accounts.ops, set(&["alice"]));
 
-    // JOIN alice, JOIN bob, JOIN alice, JOIN carol (repeats), KICK bob.
-    let recs = wait_records(&fx.log_path, 5).await;
+    // JOIN alice, JOIN bob, OP bob, JOIN alice, JOIN carol (repeats), KICK bob.
+    let recs = wait_records(&fx.log_path, 6).await;
     let kicks: Vec<&Value> = recs.iter().filter(|r| r["command"] == "KICK").collect();
     assert_eq!(kicks.len(), 1, "{recs:?}");
     let rec = kicks[0];

@@ -79,11 +79,56 @@ pub(super) fn log_membership(
     member_account: Option<&str>,
     channel: &str,
 ) -> bool {
+    log_tagged(log, command, prefix, member_account, channel, &BTreeMap::new())
+}
+
+/// Server tag on an org-mode `JOIN` record: `"1"` when the joining account
+/// is a channel operator, `"0"` otherwise. Clients cannot forge it: only `+`
+/// tags are copied from the wire.
+pub(super) const OP_TAG: &str = "dsc/op";
+
+/// A `JOIN` record. In org mode (`op` is `Some`) it also states whether the
+/// account is a channel operator (docs/EVENT-LOG.md § 4.3).
+pub(super) fn log_join(
+    log: Option<&EventLog>,
+    prefix: &str,
+    account: Option<&str>,
+    channel: &str,
+    op: Option<bool>,
+) -> bool {
+    let mut tags = BTreeMap::new();
+    if let Some(op) = op {
+        tags.insert(OP_TAG.to_string(), if op { "1" } else { "0" }.to_string());
+    }
+    log_tagged(log, "JOIN", prefix, account, channel, &tags)
+}
+
+/// Org mode `MODE #c +o` / `-o` that changed an account's operator status:
+/// one `OP` or `DEOP` record. `account` is the member whose status changed;
+/// `prefix` is who set the mode.
+pub(super) fn log_op(
+    log: Option<&EventLog>,
+    op: bool,
+    prefix: &str,
+    member_account: &str,
+    channel: &str,
+) -> bool {
+    let command = if op { "OP" } else { "DEOP" };
+    log_membership(log, command, prefix, Some(member_account), channel)
+}
+
+fn log_tagged(
+    log: Option<&EventLog>,
+    command: &'static str,
+    prefix: &str,
+    member_account: Option<&str>,
+    channel: &str,
+    tags: &BTreeMap<String, String>,
+) -> bool {
     let (Some(log), Some(account)) = (log, member_account.filter(|a| !a.is_empty())) else {
         return false;
     };
     let (msgid, ts_ms) = log.next_dse();
-    let tags = BTreeMap::new();
     log.write(&EventRecord {
         ts_ms,
         msgid: &msgid,
@@ -93,7 +138,7 @@ pub(super) fn log_membership(
         target_account: None,
         target: channel,
         text: "",
-        tags: &tags,
+        tags,
     });
     true
 }
@@ -374,6 +419,32 @@ mod tests {
             assert!(rec["tags"].as_object().unwrap().is_empty());
             assert!(rec["msgid"].as_str().unwrap().starts_with("dse-"), "{rec}");
             assert_eq!(rec.as_object().unwrap().len(), 10);
+        }
+    }
+
+    #[test]
+    fn operator_state_on_join_and_mode_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d").join("events.ndjson");
+        let log = EventLog::open(&path).unwrap();
+        assert!(!log_join(None, "a!u@h", Some("alice"), "#c", Some(true)));
+        assert!(log_join(Some(&log), "a!u@h", Some("alice"), "#c", None));
+        assert!(log_join(Some(&log), "a!u@h", Some("alice"), "#c", Some(true)));
+        assert!(log_join(Some(&log), "b!u@h", Some("bob"), "#c", Some(false)));
+        assert!(log_op(Some(&log), true, "a!u@h", "bob", "#c"));
+        assert!(log_op(Some(&log), false, "a!u@h", "bob", "#c"));
+        drop(log);
+        let recs = read_records(&path);
+        assert_eq!(recs.len(), 5);
+        assert!(recs[0]["tags"].as_object().unwrap().is_empty());
+        assert_eq!(recs[1]["command"], "JOIN");
+        assert_eq!(recs[1]["tags"][OP_TAG], "1");
+        assert_eq!(recs[2]["tags"][OP_TAG], "0");
+        for (rec, cmd) in recs[3..].iter().zip(["OP", "DEOP"]) {
+            assert_eq!(rec["command"], cmd, "{rec}");
+            assert_eq!(rec["prefix"], "a!u@h");
+            assert_eq!(rec["account"], "bob", "member's account: {rec}");
+            assert!(rec["target_account"].is_null(), "{rec}");
         }
     }
 

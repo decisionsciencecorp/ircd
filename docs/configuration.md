@@ -93,7 +93,7 @@ A client that negotiates `draft/chathistory` does **not** get JOIN auto-replay. 
 
 ## `[event_log]`
 
-Local append-only NDJSON file for sidecars: one line per accepted `PRIVMSG`, `NOTICE`, and `TAGMSG`, channel and nick targets, with client `+` tags, plus `JOIN` / `PART` / `KICK` records for SASL-authenticated clients and, in org mode, `ARCHIVE` / `UNARCHIVE` records. Record format, msgid rules, and the sidecar contract are in [EVENT-LOG.md](EVENT-LOG.md).
+Local append-only NDJSON file for sidecars: one line per accepted `PRIVMSG`, `NOTICE`, and `TAGMSG`, channel and nick targets, with client `+` tags, plus `JOIN` / `PART` / `KICK` records for SASL-authenticated clients and, in org mode, `ARCHIVE` / `UNARCHIVE` and `OP` / `DEOP` records. Record format, msgid rules, and the sidecar contract are in [EVENT-LOG.md](EVENT-LOG.md).
 
 | Key | Default | Meaning |
 |-----|---------|---------|

@@ -29,7 +29,7 @@ use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
 use io::{read_line_outcome, session_deadline_at, sleep_until_deadline, IoEvent, LineOutcome};
 use message::{
     channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_joins_on_auth,
-    log_membership, relay_client_tags, Accepted,
+    log_join, log_membership, log_op, relay_client_tags, Accepted,
 };
 use register::{register_step, RegInput, RegStep};
 
@@ -835,6 +835,7 @@ where
                                 continue;
                             }
                             let org_acct = crate::org::org_account(org_on, account.as_deref());
+                            let mut joined_as_op = false;
                             let join_result = {
                                 let mut g = shared.lock().await;
                                 // Ensure display nick is indexed before NAMES (first NICK may race).
@@ -884,6 +885,7 @@ where
                                                 if crate::org::join_grants_op(
                                                     ch, org_acct, !exists, first,
                                                 ) {
+                                                    joined_as_op = true;
                                                     ch.ops.insert(conn_id);
                                                 }
                                                 (ch.topic.clone(), false)
@@ -969,12 +971,12 @@ where
                                 Err(_) => continue,
                             };
                             channels.insert(chan.to_string());
-                            log_membership(
+                            log_join(
                                 event_log.as_deref(),
-                                "JOIN",
                                 &prefix,
                                 account.as_deref(),
                                 chan,
+                                org_acct.map(|_| joined_as_op),
                             );
                             let join_line = format!(":{prefix} JOIN :{chan}\r\n");
                             writer.write_all(join_line.as_bytes()).await?;
@@ -1856,6 +1858,8 @@ where
                         // Org `+A` / `-A` that changed the flag, in order, for
                         // the event log (ARCHIVE / UNARCHIVE).
                         let mut archive_changes: Vec<bool> = Vec::new();
+                        // Org `+o` / `-o` that changed an account's status.
+                        let mut op_changes: Vec<(String, bool)> = Vec::new();
                         let mut push_letter = |applied: &mut String, adding: bool, letter: char| {
                             let sign = if adding { '+' } else { '-' };
                             if last_sign != Some(sign) {
@@ -1922,6 +1926,11 @@ where
                                         chan.ops.insert(tid);
                                     } else {
                                         chan.ops.remove(&tid);
+                                    }
+                                    if let Some(a) = tid_account.as_deref() {
+                                        if chan.accounts.ops.contains(a) != adding {
+                                            op_changes.push((a.to_string(), adding));
+                                        }
                                     }
                                     crate::org::set_op(chan, tid_account.as_deref(), adding);
                                     push_letter(&mut applied, adding, 'o');
@@ -2035,6 +2044,9 @@ where
                                 crate::org::persist(&g, target);
                                 let _ = g.fanout_channel(target.as_str(), &line, conn_id);
                             }
+                        }
+                        for (member, op) in &op_changes {
+                            log_op(event_log.as_deref(), *op, &prefix, member, target);
                         }
                         for archived in archive_changes {
                             log_archive(

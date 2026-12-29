@@ -281,6 +281,8 @@ Channels are not destroyed when the last member leaves, and they survive a resta
 | `INVITE nick #c` | That account is recorded as invited. The nick may name a configured account that is offline; the inviter gets `341` and nobody receives an `INVITE` line. |
 | `TOPIC`, `MODE +n/+t/+i/+b/+A` | Stored. |
 
+With the event log on, each `JOIN` record states whether the account is an operator, and a change made with `MODE +o` / `-o` writes an `OP` or `DEOP` record ([EVENT-LOG.md § 4.3](EVENT-LOG.md#43-operator-records)).
+
 `+i` admits an account that is a member or has been invited (and opers, as before). So a member can rejoin an invite-only channel after a disconnect, but not after it parts.
 
 `LIST` omits a `+i` channel unless your account is a member or invited. `CHATHISTORY TARGETS` lists channels you are on **and** channels your account is a member of (so a reconnected client can see where it has history before rejoining), and never a `+i` channel your account may not see. Other `CHATHISTORY` subcommands still require you to be on the channel.

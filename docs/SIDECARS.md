@@ -67,6 +67,7 @@ Org mode requires every `[[accounts]]` name to be a valid nick, and the signed-i
 Two org-mode channel controls show up in the log, and a sidecar should handle both:
 
 - **Offline kick.** An op can `KICK` a member account that is not connected. The log gets an ordinary `KICK` membership record (`account` is the kicked account, `target_account` is `null`), so the existing membership fold drops the account. Nothing new to parse.
+- **Channel operators.** Org-mode `JOIN` records carry `dsc/op` (`"1"` or `"0"`), and `MODE #c +o` / `-o` write `OP` / `DEOP` records ([EVENT-LOG.md § 4.3](EVENT-LOG.md#43-operator-records)). Use them to limit sidecar actions to operators. Treat an account with no recorded status as not an operator.
 - **Archived channels.** `MODE #c +A` / `-A` write `ARCHIVE` / `UNARCHIVE` records ([EVENT-LOG.md § 4.2](EVENT-LOG.md#42-archive-records)). The daemon refuses new `PRIVMSG`, `NOTICE`, and `TAGMSG` to an archived channel (`404`), including edits, deletes, and reactions, so none reach the log. The sidecar should keep serving the channel's history and may show it as read-only. A sidecar that accepts writes through its own HTTP API (pins, saves, uploads) decides itself whether to refuse them for an archived channel. A sidecar that ignores unknown commands (rule 13) keeps working, but does not learn the channel is archived.
 
 ## Session tickets

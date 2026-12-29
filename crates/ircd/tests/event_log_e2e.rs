@@ -780,3 +780,62 @@ async fn org_offline_kick_and_archive_records() {
     }
     assert_eq!(recs[5]["text"], "marker");
 }
+
+/// `[org]` on: `JOIN` records state operator status in `dsc/op`, and each
+/// `MODE +o` / `-o` that changes it writes one `OP` / `DEOP` record.
+#[tokio::test(flavor = "multi_thread")]
+async fn org_operator_records() {
+    let fx = fixture_with(false, true, true);
+    with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            sasl_login(&mut w1, &mut r1, "alice", ALICE_PLAIN).await;
+            sasl_login(&mut w2, &mut r2, "bob", BOB_PLAIN).await;
+            w1.write_all(b"JOIN #m\r\n").await.unwrap();
+            let _ = read_until(&mut r1, |l| l.iter().any(|x| x.contains("366"))).await;
+            w2.write_all(b"JOIN #m\r\n").await.unwrap();
+            let _ = read_until(&mut r2, |l| l.iter().any(|x| x.contains("366"))).await;
+            w1.write_all(b"MODE #m +o bob\r\nMODE #m +o bob\r\nPING :one\r\n")
+                .await
+                .unwrap();
+            let _ = read_until(&mut r1, |l| l.iter().any(|x| x.ends_with(":one"))).await;
+            w2.write_all(b"PART #m\r\nJOIN #m\r\nPING :two\r\n")
+                .await
+                .unwrap();
+            let _ = read_until(&mut r2, |l| l.iter().any(|x| x.ends_with(":two"))).await;
+            w1.write_all(b"MODE #m -o bob\r\nPRIVMSG #m :marker\r\nPING :done\r\n")
+                .await
+                .unwrap();
+            let _ = read_until(&mut r1, |l| l.iter().any(|x| x.ends_with(":done"))).await;
+            w1.write_all(b"QUIT :x\r\n").await.unwrap();
+            w2.write_all(b"QUIT :x\r\n").await.unwrap();
+        },
+    )
+    .await;
+    let recs = wait_records(&fx.log_path, 7).await;
+    let got: Vec<(&str, &str, &str)> = recs
+        .iter()
+        .map(|r| {
+            assert_v1_shape(r);
+            (
+                r["command"].as_str().unwrap(),
+                r["account"].as_str().unwrap(),
+                r["tags"]["dsc/op"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("JOIN", "alice", "1"),
+            ("JOIN", "bob", "0"),
+            ("OP", "bob", "-"),
+            ("PART", "bob", "-"),
+            ("JOIN", "bob", "1"),
+            ("DEOP", "bob", "-"),
+            ("PRIVMSG", "alice", "-"),
+        ],
+        "{recs:?}"
+    );
+    assert_eq!(recs[2]["prefix"], "alice!alice@dsc.local");
+}

@@ -1,6 +1,6 @@
 # Event log (sidecar feed)
 
-Status: **implemented** (v1). This document is the contract for the local, append-only event log that dsc-ircd writes and sidecars read. The writer is `crates/ircd/src/event_log.rs`, hooked into `PRIVMSG`, `NOTICE`, `TAGMSG`, `JOIN`, `PART`, `KICK`, org-mode `MODE +A` / `-A`, and SASL success in `crates/ircd/src/session/` (helpers in `session/message.rs`) and opened at startup in `main.rs`. Tests: `event_log.rs` and `session/message.rs` unit tests, `crates/ircd/tests/event_log_e2e.rs`, and (echo, org mode) `crates/ircd/tests/org_mode_e2e.rs`.
+Status: **implemented** (v1). This document is the contract for the local, append-only event log that dsc-ircd writes and sidecars read. The writer is `crates/ircd/src/event_log.rs`, hooked into `PRIVMSG`, `NOTICE`, `TAGMSG`, `JOIN`, `PART`, `KICK`, org-mode `MODE +A` / `-A` and `+o` / `-o`, and SASL success in `crates/ircd/src/session/` (helpers in `session/message.rs`) and opened at startup in `main.rs`. Tests: `event_log.rs` and `session/message.rs` unit tests, `crates/ircd/tests/event_log_e2e.rs`, and (echo, org mode) `crates/ircd/tests/org_mode_e2e.rs`.
 
 Everything here is written so that a sidecar author can work from it without guessing. Where the code shapes a decision, the relevant file is named.
 
@@ -22,7 +22,7 @@ The event log is **not**:
 - **A replacement for `CHATHISTORY`.** SQLite history, JOIN auto-replay, and `CHATHISTORY` keep their current behavior. Clients never read the event log. See [section 10](#10-relation-to-history-sqlite).
 - **A server-to-server link.** dsc-ircd has no S2S protocol and this does not add one. The log is local to one host and one daemon.
 - **A write path into the daemon.** Sidecars cannot inject messages through it. A sidecar that wants to speak does so as an ordinary IRC client.
-- **An audit log of everything.** Only the message commands, membership records, and org-mode archive records in [section 4](#4-events-that-are-written) are written.
+- **An audit log of everything.** Only the message commands, membership records, and org-mode archive and operator records in [section 4](#4-events-that-are-written) are written.
 
 ## 2. File format
 
@@ -47,10 +47,10 @@ Every record has exactly these fields in v1. All are always present, in message 
 | `v` | number | Record format version. `1` for everything in this document. |
 | `ts` | string | Time the daemon accepted the message. RFC3339 UTC, millisecond precision, `Z` suffix: `2026-12-28T15:04:05.123Z`. This is the exact output of `ircd_core::tags::unix_ms_to_rfc3339`, the same formatter that produces the IRCv3 `time=` tag and history timestamps. |
 | `msgid` | string | Message id. See [3.1](#31-msgid). |
-| `command` | string | `"PRIVMSG"`, `"NOTICE"`, or `"TAGMSG"` for messages; `"JOIN"`, `"PART"`, or `"KICK"` for membership records ([4.1](#41-membership-records)); `"ARCHIVE"` or `"UNARCHIVE"` for org-mode archive records ([4.2](#42-archive-records)). Upper case. |
-| `prefix` | string | Prefix of the client that acted, as the daemon puts it on the wire, without the leading `:`. Form `nick!user@host`. For messages, `JOIN`, and `PART` this is the sender / member. For `KICK` it is the **kicker**. For `ARCHIVE` / `UNARCHIVE` it is the operator who set the mode. |
+| `command` | string | `"PRIVMSG"`, `"NOTICE"`, or `"TAGMSG"` for messages; `"JOIN"`, `"PART"`, or `"KICK"` for membership records ([4.1](#41-membership-records)); `"ARCHIVE"` or `"UNARCHIVE"` for org-mode archive records ([4.2](#42-archive-records)); `"OP"` or `"DEOP"` for org-mode operator records ([4.3](#43-operator-records)). Upper case. |
+| `prefix` | string | Prefix of the client that acted, as the daemon puts it on the wire, without the leading `:`. Form `nick!user@host`. For messages, `JOIN`, and `PART` this is the sender / member. For `KICK` it is the **kicker**. For `ARCHIVE` / `UNARCHIVE` and `OP` / `DEOP` it is the operator who set the mode. |
 | `account` | string or `null` | Messages: SASL account name of the sender, `null` when the sender did not authenticate. Recorded for all three message commands, including `NOTICE` (which today does not carry the `account` tag on the wire). Membership records: the account **whose membership changed** (the joiner, the leaver, the kicked account), never `null`. Archive records: the **operator** who set `+A` / `-A`, never `null`. Never the empty string. |
-| `target_account` | string or `null` | SASL account of the **recipient connection** for nick-target `PRIVMSG`, `NOTICE`, and `TAGMSG`, read under the same state lock that resolves the nick to a connection. In [org mode](#12-org-mode-offline-messages-edits-and-deletes), a `PRIVMSG` or `TAGMSG` to a configured account that is **offline** records that account (canonical spelling from `[[accounts]]`). `null` when the recipient did not authenticate, for every channel target, and for every membership and archive record. Never the empty string. |
+| `target_account` | string or `null` | SASL account of the **recipient connection** for nick-target `PRIVMSG`, `NOTICE`, and `TAGMSG`, read under the same state lock that resolves the nick to a connection. In [org mode](#12-org-mode-offline-messages-edits-and-deletes), a `PRIVMSG` or `TAGMSG` to a configured account that is **offline** records that account (canonical spelling from `[[accounts]]`). `null` when the recipient did not authenticate, for every channel target, and for every membership, archive, and operator record. Never the empty string. |
 | `target` | string | Channel name or nick exactly as the sender wrote it. Not case-folded. Compare with ASCII case-folding (`CASEMAPPING=ascii`). A target starting with `#` is a channel; anything else is a nick. Membership and archive records: the channel. |
 | `text` | string | Message text: the final parameter, without the leading `:`. Always `""` for `TAGMSG`, even if the client sent a trailing parameter. Always `""` for membership and archive records (no part or kick reason). |
 | `tags` | object | Client-only tags the sender attached. See [3.2](#32-tags). `{}` when there are none. Always `{}` for membership and archive records. |
@@ -77,7 +77,7 @@ For the `dse` form:
 
 A sender that enabled `echo-message` receives its own copy of the relayed line, with the same `msgid` and `time` the recipients and the log have ([protocol.md § Echo message](protocol.md#echo-message)). That is how a client learns the id of a message it just sent, for later replies, reactions, edits, and deletes. A sender without `echo-message` never sees its own msgid.
 
-Membership and archive records put nothing on the wire. Their `dse` id exists only in the log.
+Membership, archive, and operator records put nothing on the wire. Their `dse` id exists only in the log.
 
 ### 3.2 tags
 
@@ -87,7 +87,7 @@ Membership and archive records put nothing on the wire. Their `dse` id exists on
 - Values are the **unescaped** tag values as JSON strings (IRCv3 `\:` → `;`, `\s` → space, and so on, via `unescape_tag_value`).
 - A tag sent without a value, or with an empty value, is recorded as `""`. IRCv3 treats those two forms as equivalent.
 - If the client repeats a key, the last occurrence wins, as IRCv3 message-tags specifies.
-- Only `+` tags are recorded: the same set `client_only_tag_payload` selects for relay today. Server-assigned tags (`msgid`, `time`, `account`) are already their own fields. Other non-`+` tags a client sends (`label`, `batch`, …) are not relayed today and are not recorded.
+- Only `+` tags are recorded: the same set `client_only_tag_payload` selects for relay today. Server-assigned tags (`msgid`, `time`, `account`) are already their own fields. Other non-`+` tags a client sends (`label`, `batch`, …) are not relayed today and are not recorded. The one non-`+` key is the server-set `dsc/op` on org-mode `JOIN` records ([4.3](#43-operator-records)).
 - Tags are recorded whether or not the sender negotiated `message-tags`. If the daemon parsed them, they are recorded.
 - **Wire and log agree.** Relay to `message-tags` recipients unescapes each client tag value and escapes it once (`escape_client_tag_block`), so the value a recipient unescapes equals the value in `tags`. A lone trailing `\` is dropped in both places. (Before card #9020 the relay escaped the already-escaped wire value a second time, so `+note=a\sb` arrived as `a\\sb`.)
 
@@ -128,14 +128,14 @@ A history sidecar needs to know which **accounts** were in a channel, and when, 
 | `KICK` | A SASL-authenticated client is kicked from a channel. Whoever kicks does not need to be authenticated. | The **kicked** client | The kicker |
 | `KICK` | Org mode: an op kicks a member account that is offline ([protocol.md § Offline kick](protocol.md#offline-kick)). Same shape as the row above. | The **kicked** account (canonical spelling) | The kicker |
 
-`target` is the channel, `text` is `""`, `tags` is `{}`, `target_account` is `null`, and `msgid` is a `dse` id.
+`target` is the channel, `text` is `""`, `tags` is `{}` (except the org-mode `dsc/op` tag on `JOIN`, [4.3](#43-operator-records)), `target_account` is `null`, and `msgid` is a `dse` id.
 
 **Not written** for membership:
 
 - Clients without a SASL account. Their joins, parts, and kicks produce nothing. If such a client later authenticates, the SASL row above covers the channels it is in then.
 - Failed or no-op attempts: `403`, `405`, `471`, `473`, `474`, a `JOIN` to a channel the client is already in, a `PART` answered with `442`, a `KICK` answered with `441` or `482`.
 - `QUIT`, disconnect (EOF, timeout, flood, error), and `KILL`. These end a **connection**, not an account's membership. Membership is durable across disconnects: an account stays a member of a channel, as far as the log is concerned, until a `PART` or `KICK` record for that account and channel. A later `JOIN` by the same account is a repeat and changes nothing.
-- `NICK` changes, channel mode changes (except `+A` / `-A`, [4.2](#42-archive-records)), `INVITE`, and channel removal when the last member leaves.
+- `NICK` changes, channel mode changes (except `+A` / `-A`, [4.2](#42-archive-records), and `+o` / `-o`, [4.3](#43-operator-records)), `INVITE`, and channel removal when the last member leaves.
 - Org mode's replacement of an older connection by a newer one of the same account. It ends a connection, like `QUIT`.
 
 Membership records change no wire output. Clients see the same `JOIN`, `PART`, and `KICK` lines with or without the log.
@@ -157,10 +157,23 @@ One `MODE` line may carry several changes (`+A-A`); each one that flips the flag
 
 While a channel is archived the daemon refuses `PRIVMSG`, `NOTICE`, and `TAGMSG` to it with `404`, so no message records for that channel appear between an `ARCHIVE` and the next `UNARCHIVE`. Membership records still do.
 
+### 4.3 Operator records
+
+Org mode only. A sidecar that limits some actions to channel operators learns who they are from the log.
+
+- Every `JOIN` record written for an org-mode join carries the server-set tag `dsc/op`: `"1"` when the joining account is a channel operator (including the account that created the channel), `"0"` otherwise. It is authoritative for that account at that point in the log. Clients cannot set it, because only `+` tags are copied from the wire. The key is absent with org mode off and in logs written by older daemons.
+
+| Command | Written when | `account` | `prefix` |
+|---------|--------------|-----------|----------|
+| `OP` | `MODE #c +o <nick>` makes the account an operator. | The **member** who gained it | Who set the mode |
+| `DEOP` | `MODE #c -o <nick>` takes it away. | The **member** who lost it | Who set the mode |
+
+`target` is the channel, `text` is `""`, `tags` is `{}`, `target_account` is `null`, and `msgid` is a `dse` id. These records change no one's membership. A `MODE` that leaves the status as it was, or fails, writes nothing. After a `PART` or `KICK` the account is no longer a member; if it rejoins, the new `JOIN` record states its status again.
+
 ## 5. Events that are not written
 
 - Connection events and the membership cases excluded in [4.1](#41-membership-records): `QUIT`, `KILL`, connect, disconnect, and `JOIN` / `PART` / `KICK` of clients without a SASL account or that failed.
-- `NICK`, `MODE` (other than org-mode `+A` / `-A`), `TOPIC`, `INVITE`, `AWAY`.
+- `NICK`, `MODE` (other than org-mode `+A` / `-A` and `+o` / `-o`), `TOPIC`, `INVITE`, `AWAY`.
 - Operator commands, registration, `CAP`, `AUTHENTICATE`, `PING`/`PONG`, and every other command not listed in [section 4](#4-events-that-are-written).
 - Server-generated messages: numerics, server notices, history playback batches, the `301` away auto-reply.
 - Rejected or dropped messages (see section 4).
@@ -309,7 +322,7 @@ The two stores are independent and both may be on.
 
 | | `[history]` SQLite | `[event_log]` NDJSON |
 |---|---|---|
-| Stores | Channel `PRIVMSG` only | Channel and nick `PRIVMSG`, `NOTICE`, `TAGMSG`; account `JOIN` / `PART` / `KICK`; org `ARCHIVE` / `UNARCHIVE` |
+| Stores | Channel `PRIVMSG` only | Channel and nick `PRIVMSG`, `NOTICE`, `TAGMSG`; account `JOIN` / `PART` / `KICK`; org `ARCHIVE` / `UNARCHIVE`, `OP` / `DEOP` |
 | Client tags | Not stored | Stored (`tags`) |
 | Readers | The daemon (`CHATHISTORY`, JOIN replay) | Sidecars only |
 | Retention | `max_per_channel`, `max_total_rows` | None in v1 |
@@ -340,7 +353,7 @@ A sidecar that reads the event log:
 11. **Authorizes by account, never by nick.** Nicks are not bound to accounts; anyone can take a nick after its owner leaves. Serve a stored record only to a client authenticated (to the sidecar) as an account the record names:
     - **Direct message** (nick `target`): the sender `account` or the recipient `target_account`. A side whose account is `null` was not logged in and cannot be authorized later for that message.
     - **Channel message** (`#` `target`): an account that was a member of that channel when the message was written, per the membership records before it in file order.
-12. **Tracks membership from records, not connections.** Fold `JOIN`, `PART`, and `KICK` records into a per-channel set of accounts (compare channel names with ASCII case-folding). `JOIN` adds `account`; `PART` and `KICK` remove `account` (for `KICK` that is the kicked account, not the `prefix`). A repeat `JOIN` is a no-op. There are no `QUIT` or disconnect records: an account stays a member until a `PART` or `KICK` (section 4.1). Apply the ordering caveat in 4.1 at join and part boundaries. `ARCHIVE` / `UNARCHIVE` (4.2) are not membership changes; never add or remove their `account`.
+12. **Tracks membership from records, not connections.** Fold `JOIN`, `PART`, and `KICK` records into a per-channel set of accounts (compare channel names with ASCII case-folding). `JOIN` adds `account`; `PART` and `KICK` remove `account` (for `KICK` that is the kicked account, not the `prefix`). A repeat `JOIN` is a no-op. There are no `QUIT` or disconnect records: an account stays a member until a `PART` or `KICK` (section 4.1). Apply the ordering caveat in 4.1 at join and part boundaries. `ARCHIVE` / `UNARCHIVE` (4.2) and `OP` / `DEOP` (4.3) are not membership changes; never add or remove their `account`.
 13. **Ignores unknown `command` values.** Process the commands it knows and skip the rest, so a later card can add record kinds without breaking it.
 14. **Enforces edit and delete authorship.** The daemon routes `+dsc/edit` and `+dsc/delete` without checking who wrote the original ([section 12](#12-org-mode-offline-messages-edits-and-deletes)). Apply one only when its `account` is non-`null` and equals the `account` of the record whose `msgid` it names, and that record's `target` matches (ASCII case-insensitively for channels). Ignore the rest.
 
