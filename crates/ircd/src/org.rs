@@ -323,7 +323,14 @@ fn write_channel(tx: &Connection, ch: &PersistedChannel) -> rusqlite::Result<()>
     tx.execute(
         "INSERT OR REPLACE INTO org_channel (name, topic, mode_n, mode_t, mode_i, archived)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![ch.name, ch.topic, ch.mode_n, ch.mode_t, ch.mode_i, ch.archived],
+        params![
+            ch.name,
+            ch.topic,
+            ch.mode_n,
+            ch.mode_t,
+            ch.mode_i,
+            ch.archived
+        ],
     )?;
     tx.execute(
         "DELETE FROM org_channel_account WHERE channel = ?1",
@@ -752,6 +759,24 @@ pub fn has_client_tag(tags: Option<&str>, key: &str) -> bool {
 /// appended to channel history.
 pub fn is_edit(enabled: bool, tags: Option<&str>) -> bool {
     enabled && has_client_tag(tags, EDIT_TAG)
+}
+
+/// The history row id a channel `TAGMSG` asks to delete: the value of its
+/// `+dsc/delete` tag when org mode is on and that value is a history msgid
+/// (`dsc<id>`). Other msgids (event-log `dse…`, foreign ids) are not in
+/// channel history and give `None`.
+pub fn delete_target(enabled: bool, tags: Option<&str>) -> Option<i64> {
+    if !enabled {
+        return None;
+    }
+    let value = tags?.split(';').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        (k == DELETE_TAG).then_some(v)
+    })?;
+    let value = ircd_core::tags::unescape_tag_value_lossy(value);
+    // Only the canonical form the daemon writes (`dsc+5`, `dsc05` are not ids).
+    crate::history::HistoryStore::parse_msgid(&value)
+        .filter(|id| *id > 0 && format!("dsc{id}") == value)
 }
 
 /// Org-mode registration gate outcome.
@@ -1382,6 +1407,21 @@ mod tests {
         assert!(is_edit(true, Some("+dsc/edit=dsc4")));
         assert!(!is_edit(false, Some("+dsc/edit=dsc4")));
         assert!(!is_edit(true, Some("+draft/reply=dsc4")));
+
+        assert_eq!(delete_target(true, Some("+dsc/delete=dsc12")), Some(12));
+        assert_eq!(
+            delete_target(true, Some("label=x;+dsc/delete=dsc3")),
+            Some(3)
+        );
+        assert_eq!(delete_target(false, Some("+dsc/delete=dsc12")), None);
+        assert_eq!(delete_target(true, Some("+dsc/delete=dse12")), None);
+        assert_eq!(delete_target(true, Some("+dsc/delete=dsc0")), None);
+        assert_eq!(delete_target(true, Some("+dsc/delete=dsc-1")), None);
+        assert_eq!(delete_target(true, Some("+dsc/delete=dsc+5")), None);
+        assert_eq!(delete_target(true, Some("+dsc/delete=dsc05")), None);
+        assert_eq!(delete_target(true, Some("+dsc/delete")), None);
+        assert_eq!(delete_target(true, Some("+dsc/deletex=dsc1")), None);
+        assert_eq!(delete_target(true, None), None);
     }
 
     #[test]
@@ -1516,7 +1556,11 @@ mod tests {
             format!("dsc-t1.alice.2000000001.{sig}"),
             format!("dsc-t1.Alice.2000000000.{sig}"),
         ] {
-            assert_eq!(k.verify(&forged, 0), Err(TicketError::BadSignature), "{forged}");
+            assert_eq!(
+                k.verify(&forged, 0),
+                Err(TicketError::BadSignature),
+                "{forged}"
+            );
         }
         // Another secret, or a nonce the ticket was not signed with.
         let other = SessionKey::new(&[7u8; 32], None).unwrap();
@@ -1722,21 +1766,43 @@ mod tests {
             check_rename(s, &r)
         }
         assert_eq!(check(&s, req(1, "#none", "#x")), Err(NoSuchChannel));
-        assert_eq!(check(&s, req(1, "#secret", "#x")), Err(NoSuchChannel), "hidden");
+        assert_eq!(
+            check(&s, req(1, "#secret", "#x")),
+            Err(NoSuchChannel),
+            "hidden"
+        );
         assert_eq!(check(&s, req(1, "#taken", "#x")), Err(NotOnChannel));
         assert_eq!(check(&s, req(2, "#lab", "#x")), Err(NotOperator));
         let mut oper = req(2, "#lab", "#x");
         oper.is_oper = true;
         assert_eq!(check(&s, oper), Ok(()), "IRC operator on the channel");
-        assert!(matches!(check(&s, req(1, "#gdm-ab", "#x")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "#GDM-x")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#arch", "#x")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "nohash")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "#a b")), Err(CannotRename(_))));
+        assert!(matches!(
+            check(&s, req(1, "#gdm-ab", "#x")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "#GDM-x")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#arch", "#x")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "nohash")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "#a b")),
+            Err(CannotRename(_))
+        ));
         let mut short = req(1, "#lab", "#toolong");
         short.max_channel_length = 4;
         assert!(matches!(check(&s, short), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "#lab")), Err(CannotRename(_))));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "#lab")),
+            Err(CannotRename(_))
+        ));
         assert_eq!(check(&s, req(1, "#lab", "#TAKEN")), Err(InUse));
         assert_eq!(check(&s, req(1, "#lab", "#LAB")), Ok(()), "case-only");
         assert_eq!(check(&s, req(1, "#lab", "#new")), Ok(()));
@@ -1772,7 +1838,10 @@ mod tests {
             Some(JoinRedirect::Renamed("#new".into()))
         );
         s.channel_mut("#new").unwrap().mode_i = true;
-        assert_eq!(join_redirect(&s, "#lab", Some("bob")), Some(JoinRedirect::Hidden));
+        assert_eq!(
+            join_redirect(&s, "#lab", Some("bob")),
+            Some(JoinRedirect::Hidden)
+        );
         assert_eq!(
             join_redirect(&s, "#lab", Some("alice")),
             Some(JoinRedirect::Renamed("#new".into())),

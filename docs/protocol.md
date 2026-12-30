@@ -396,14 +396,25 @@ With `[event_log] enabled = true` as well, a `PRIVMSG` or `TAGMSG` to a nick tha
 
 ### Edits and deletes
 
-Two client tags (they need `message-tags`) express edits and deletes. The daemon only routes them; a sidecar enforces who may edit or delete what.
+Two client tags (they need `message-tags`) express edits and deletes. The daemon routes both without checking them; a sidecar enforces who may edit or delete what in the history it serves. The daemon also applies an authorized delete to its own channel history, as described below.
 
 | Action | Send | Daemon does |
 |--------|------|-------------|
 | Edit | `@+dsc/edit=<msgid> PRIVMSG <target> :<replacement text>` | Relays it like any `PRIVMSG` and logs it. A channel edit is **not** appended to channel history (`CHATHISTORY` and JOIN replay keep the original), so its `msgid` is a `dse-…` id when the event log is on, and absent when it is off. |
-| Delete | `@+dsc/delete=<msgid> TAGMSG <target>` | Relays and logs it like any `TAGMSG`. |
+| Delete | `@+dsc/delete=<msgid> TAGMSG <target>` | Relays and logs it like any `TAGMSG`. For a channel delete with `[history]` on, it then also blanks the named history row when the sender wrote it (see below). |
 
-With org mode off, `+dsc/edit` is an ordinary client tag and the message is stored in history like any other.
+**Deletes in channel history.** After relaying and logging a channel `TAGMSG` that carries `+dsc/delete=<msgid>`, the daemon applies it to its SQLite channel history when all of these hold:
+
+- `<msgid>` is a history id (`dsc<id>`). Other ids (`dse-…`, or anything else) are not in history and are ignored.
+- The row is in the `TAGMSG`'s target channel. A row moved by an org-mode `RENAME` is found under the new name, so a delete sent to the channel's current name finds messages written before the rename.
+- The nick in the row's prefix equals the sender's account, ASCII case-insensitively. In org mode the nick is the account, so only the author can delete.
+- The row is not already deleted.
+
+The row is kept with its id and timestamp; its text is cleared and it is marked deleted. `CHATHISTORY` and JOIN replay then send it as one `PRIVMSG` from the original sender, with the same `msgid` and `time`, and the text `[message deleted]`. It is never split or sent as a multiline batch, even if the original was multiline. A non-author's delete, a delete naming a row in another channel, and a delete of a `dse` id leave history unchanged; they are still relayed and logged.
+
+The history update runs after delivery and never blocks or fails it. If it fails, the daemon logs a rate-limited warning and the original text stays in history. Messages deleted before this behavior existed are not blanked: the daemon does not read the event log back. Clearing a row does not securely erase the old text from free pages of the SQLite file. Edits are unchanged: history keeps the original text.
+
+With org mode off, `+dsc/edit` and `+dsc/delete` are ordinary client tags: the message is stored in history like any other, and a delete changes nothing.
 
 ### Multiline messages
 
@@ -506,7 +517,7 @@ A client **without** both capabilities receives the component lines as separate 
 - A multiline message is **one** message: one `msgid`, one SQLite history row for a channel `PRIVMSG`, and one event-log record. Both store the combined value, LFs included ([EVENT-LOG.md § 13](EVENT-LOG.md#13-org-mode-multiline-messages)).
 - History keeps the text, not the line composition. `CHATHISTORY` and JOIN auto-replay rebuild lines from it: one line per LF-separated segment, and in org mode a segment longer than 350 bytes is split on a UTF-8 (preferably word) boundary into `draft/multiline-concat` lines. A capable client gets a `draft/multiline` batch; inside a `CHATHISTORY` batch it is nested, and its opening line carries `@batch=chathist` with the `msgid` and `time`. Other clients get the lines without blanks, `msgid` on the first, each tagged `@batch=chathist` when they enabled `batch`. A history row without an LF and no longer than 350 bytes replays as the single line it always was.
 - A raw LF never appears inside a wire line.
-- **Edit:** put `+dsc/edit=<msgid>` on the opening `BATCH`; the combined value is the full replacement text. **Delete:** `@+dsc/delete=<msgid> TAGMSG <target>` with the message's one `msgid` removes the whole message. There is no `REDACT` command.
+- **Edit:** put `+dsc/edit=<msgid>` on the opening `BATCH`; the combined value is the full replacement text. **Delete:** `@+dsc/delete=<msgid> TAGMSG <target>` with the message's one `msgid` removes the whole message; in channel history the author's delete leaves one `[message deleted]` line ([Edits and deletes](#edits-and-deletes)). There is no `REDACT` command.
 
 #### Server queues
 

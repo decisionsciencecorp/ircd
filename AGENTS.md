@@ -54,7 +54,7 @@ If the user asks for any of these, say it is unavailable and ask whether to cont
 - Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file with unhashed passwords, and changes need a restart.
 - One account connected on two devices at once. The newer connection replaces the older one.
 - Voice, video, screen sharing, or end-to-end encryption. The server operator can read messages.
-- Retention policies or automatic deletion. Deleted messages remain in the event log and dsc-ircd's history.
+- Retention policies or automatic deletion. The event log keeps the original text. In org mode, an author's channel delete blanks the history row, and replay shows `[message deleted]`.
 - A native iOS or desktop app. Those users install the web app.
 - Importing history from another chat tool, or running several servers together.
 

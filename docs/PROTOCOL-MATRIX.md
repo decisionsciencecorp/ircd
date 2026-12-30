@@ -145,7 +145,8 @@ Off by default; with it off none of these rows change behavior. Manual: [protoco
 | `+i` admits member and invited accounts; INVITE of an offline account | PASS | `invite_only_admits_members_after_disconnect_and_offline_invites` |
 | LIST and CHATHISTORY TARGETS hide `+i` channels from outsiders | PASS | `list_and_chathistory_targets_hide_invite_only_channels` |
 | PRIVMSG / TAGMSG to an offline account (event log on) | PASS | `offline_dm_is_logged_with_target_account`, `offline_dm_needs_org_mode_and_event_log` |
-| `+dsc/edit` not stored in history; `+dsc/delete` relayed | PASS | `edit_is_relayed_and_logged_but_not_stored_in_history` |
+| `+dsc/edit` not stored in history; author's `+dsc/delete` blanks the original row | PASS | `edit_is_relayed_and_logged_but_not_stored_in_history` |
+| Author's channel `+dsc/delete` blanks the history row; `CHATHISTORY` / JOIN replay show one `[message deleted]` line with the same msgid; other deletes change nothing | PASS | `delete_history_e2e::author_delete_blanks_history_and_replays_the_placeholder`, `refused_deletes_leave_history_unchanged`, `delete_after_rename_finds_the_row`, `deleted_multiline_row_replays_as_one_placeholder_line` |
 | `draft/multiline` advertised and handled in org mode only; `BATCH` stays `421` with it off | PASS | `multiline_e2e::multiline_is_advertised_and_handled_in_org_mode_only`, `org_off_cap_list_and_batch_verb_are_unchanged` |
 | Multiline delivery: batch to capable clients, blank-free fallback lines, msgid / client tags on the first, one history row and one event record with the combined text | PASS | `channel_batch_reaches_capable_and_fallback_clients_once_stored_and_logged` |
 | Multiline validation: `MULTILINE_MAX_BYTES` / `MAX_LINES` / `INVALID_TARGET` / `INVALID` | PASS | `invalid_batches_fail_and_deliver_nothing` |

@@ -13,8 +13,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ircd_core::tags::{
-    adapt_bus_line, prepend_tag, prepend_tag_block, split_tags, tag_server_time,
-    unix_ms_to_rfc3339,
+    adapt_bus_line, prepend_tag, prepend_tag_block, split_tags, tag_server_time, unix_ms_to_rfc3339,
 };
 use ircd_core::{ascii_casefold, field_has_control, RawLine};
 
@@ -152,10 +151,14 @@ impl Batch {
             });
         }
         if field_has_control(text) {
-            return Err(Fail::Invalid("Invalid multiline batch with control characters"));
+            return Err(Fail::Invalid(
+                "Invalid multiline batch with control characters",
+            ));
         }
         if concat && text.is_empty() {
-            return Err(Fail::Invalid("Invalid multiline batch with concatenated blank line"));
+            return Err(Fail::Invalid(
+                "Invalid multiline batch with concatenated blank line",
+            ));
         }
         if self.parts.len() >= MAX_LINES {
             return Err(Fail::MaxLines);
@@ -179,7 +182,9 @@ impl Batch {
             return Err(Fail::Invalid("Invalid multiline batch with no lines"));
         };
         if self.parts.iter().all(|p| p.text.is_empty()) {
-            return Err(Fail::Invalid("Invalid multiline batch with blank lines only"));
+            return Err(Fail::Invalid(
+                "Invalid multiline batch with blank lines only",
+            ));
         }
         let text = combine(&self.parts);
         Ok(Ready {
@@ -256,7 +261,13 @@ impl Ready {
     }
 
     fn body(&self, prefix: &str) -> String {
-        body(prefix, &self.reference, self.command, &self.target, &self.parts)
+        body(
+            prefix,
+            &self.reference,
+            self.command,
+            &self.target,
+            &self.parts,
+        )
     }
 }
 
@@ -388,7 +399,11 @@ fn head_line(prefix: &str, reference: &str, target: &str) -> String {
 fn body(prefix: &str, reference: &str, command: &str, target: &str, parts: &[Part]) -> String {
     let mut out = String::new();
     for p in parts {
-        let concat = if p.concat { ";draft/multiline-concat" } else { "" };
+        let concat = if p.concat {
+            ";draft/multiline-concat"
+        } else {
+            ""
+        };
         out.push_str(&format!(
             "@batch={reference}{concat} :{prefix} {command} {target} :{}\r\n",
             p.text
@@ -506,7 +521,11 @@ pub(super) fn adapt(payload: &str, caps: &HashSet<String>, outer: Option<&str>) 
         if text.is_empty() {
             continue;
         }
-        let tags = if first { head_tags } else { later_tags.as_str() };
+        let tags = if first {
+            head_tags
+        } else {
+            later_tags.as_str()
+        };
         first = false;
         let bare = format!(":{prefix} {} {target} :{text}\r\n", m.command);
         let line = adapt_bus_line(&prepend_tag_block(&bare, tags), caps);
@@ -574,12 +593,19 @@ fn split_point(s: &str, limit: usize) -> usize {
 /// rows are rendered as a multiline batch ([`adapt`]): a nested
 /// `draft/multiline` batch for capable clients, split lines otherwise. A raw
 /// `\n` never reaches the wire inside a line.
+///
+/// A deleted row is always one `PRIVMSG` carrying
+/// [`crate::history::DELETED_PLACEHOLDER`], with its msgid and time: never
+/// split, never a multiline batch, and never skipped for its empty text.
 pub(super) fn replay(
     h: &HistMsg,
     caps: &HashSet<String>,
     outer: Option<&str>,
     org_on: bool,
 ) -> String {
+    if h.deleted {
+        return with_outer(adapt_bus_line(&h.tagged_privmsg(), caps), outer);
+    }
     let long = org_on && h.text.len() > REPLAY_CHUNK_BYTES;
     if !h.text.contains('\n') && !long {
         return with_outer(adapt_bus_line(&h.tagged_privmsg(), caps), outer);
@@ -605,13 +631,7 @@ mod tests {
     }
 
     fn full() -> HashSet<String> {
-        caps(&[
-            "batch",
-            CAP,
-            "message-tags",
-            "server-time",
-            "account-tag",
-        ])
+        caps(&["batch", CAP, "message-tags", "server-time", "account-tag"])
     }
 
     fn line(s: &str) -> RawLine {
@@ -619,10 +639,7 @@ mod tests {
     }
 
     fn feed(b: &mut Batches, lines: &[&str], caps: &HashSet<String>) -> Vec<Step> {
-        lines
-            .iter()
-            .map(|l| b.intercept(line(l), caps))
-            .collect()
+        lines.iter().map(|l| b.intercept(line(l), caps)).collect()
     }
 
     fn ready(steps: Vec<Step>) -> Ready {
@@ -709,10 +726,7 @@ mod tests {
             Step::Consumed
         ));
         // Unknown close is ignored; ours finishes.
-        assert!(matches!(
-            b.intercept(line("BATCH -zz"), &c),
-            Step::Consumed
-        ));
+        assert!(matches!(b.intercept(line("BATCH -zz"), &c), Step::Consumed));
         let r = ready(vec![b.intercept(line("BATCH -a"), &c)]);
         assert_eq!(r.text, "in");
     }
@@ -729,7 +743,11 @@ mod tests {
             ("BATCH +a draft/multiline", "Multiline batch needs a target"),
         ];
         for (l, why) in cases {
-            assert_eq!(fail_of(&b.intercept(line(l), &c)), &Fail::Invalid(why), "{l}");
+            assert_eq!(
+                fail_of(&b.intercept(line(l), &c)),
+                &Fail::Invalid(why),
+                "{l}"
+            );
             assert!(b.open.is_none());
         }
         let no_cap = caps(&[CAP, "message-tags"]);
@@ -840,7 +858,10 @@ mod tests {
         for _ in 1..MAX_LINES {
             b.intercept(line("@batch=r;draft/multiline-concat PRIVMSG #c :x"), &c);
         }
-        assert_eq!(ready(vec![b.intercept(line("BATCH -r"), &c)]).text.len(), MAX_LINES);
+        assert_eq!(
+            ready(vec![b.intercept(line("BATCH -r"), &c)]).text.len(),
+            MAX_LINES
+        );
         let many: Vec<String> = (0..=MAX_LINES)
             .map(|_| "@batch=r PRIVMSG #c :x".to_string())
             .collect();
@@ -987,6 +1008,7 @@ mod tests {
             ts_ms: 0,
             prefix: "a!b@c".into(),
             text: "t".into(),
+            deleted: false,
         };
         assert_eq!(stored_opening(None, &h), h.tagged_privmsg());
         assert!(!is_payload(&h.tagged_privmsg()));
@@ -1034,7 +1056,11 @@ mod tests {
     #[test]
     fn fallback_recipient_gets_lines_without_blanks() {
         let p = payload(&sample());
-        let out = adapt(&p, &caps(&["message-tags", "server-time", "account-tag"]), None);
+        let out = adapt(
+            &p,
+            &caps(&["message-tags", "server-time", "account-tag"]),
+            None,
+        );
         let t = "time=2026-12-29T10:00:00.000Z";
         assert_eq!(
             wire(&out),
@@ -1060,14 +1086,19 @@ mod tests {
             .all(|l| l.starts_with("@batch=chathist :a!a@dsc.local PRIVMSG #lab :")));
         assert_eq!(adapt("", &full(), None), "");
         // Malformed inner lines are skipped rather than sent.
-        let odd = ":a BATCH +z draft/multiline #x\r\n@batch=z :a PRIVMSG\r\n@batch=z\r\n:a BATCH -z\r\n";
+        let odd =
+            ":a BATCH +z draft/multiline #x\r\n@batch=z :a PRIVMSG\r\n@batch=z\r\n:a BATCH -z\r\n";
         assert_eq!(adapt(odd, &HashSet::new(), None), "");
     }
 
     #[test]
     fn close_stamps_time_once() {
         let r = sample();
-        let untimed = close(Some(&r), opening(Some(&r), "a!a@h", "PRIVMSG", "#lab", ""), "a!a@h");
+        let untimed = close(
+            Some(&r),
+            opening(Some(&r), "a!a@h", "PRIVMSG", "#lab", ""),
+            "a!a@h",
+        );
         assert!(untimed.starts_with("@time="), "{untimed}");
         let h = HistMsg {
             id: 4,
@@ -1075,6 +1106,7 @@ mod tests {
             ts_ms: 1_000,
             prefix: "a!a@h".into(),
             text: r.text.clone(),
+            deleted: false,
         };
         let stored = close(Some(&r), stored_opening(Some(&r), &h), "a!a@h");
         assert!(
@@ -1089,9 +1121,18 @@ mod tests {
         assert_eq!(
             split_text("a\n\nb", None),
             vec![
-                Part { text: "a".into(), concat: false },
-                Part { text: "".into(), concat: false },
-                Part { text: "b".into(), concat: false },
+                Part {
+                    text: "a".into(),
+                    concat: false
+                },
+                Part {
+                    text: "".into(),
+                    concat: false
+                },
+                Part {
+                    text: "b".into(),
+                    concat: false
+                },
             ]
         );
         let words = "word ".repeat(180);
@@ -1112,7 +1153,10 @@ mod tests {
         assert_eq!(combine(&parts), odd);
         // A space too early in the window is ignored.
         let early = format!("a {}", "b".repeat(400));
-        assert_eq!(split_text(&early, Some(REPLAY_CHUNK_BYTES))[0].text.len(), 350);
+        assert_eq!(
+            split_text(&early, Some(REPLAY_CHUNK_BYTES))[0].text.len(),
+            350
+        );
         // Wider-than-limit first character.
         assert_eq!(split_point("€€", 1), 3);
     }
@@ -1124,6 +1168,7 @@ mod tests {
             ts_ms: 1_700_000_000_000,
             prefix: "a!a@dsc.local".into(),
             text: text.into(),
+            deleted: false,
         }
     }
 
@@ -1131,7 +1176,11 @@ mod tests {
     fn replay_single_line_rows_as_before() {
         let h = row(&"x".repeat(1000));
         let c = full();
-        let legacy = prepend_tag(&adapt_bus_line(&h.tagged_privmsg(), &c), "batch", "chathist");
+        let legacy = prepend_tag(
+            &adapt_bus_line(&h.tagged_privmsg(), &c),
+            "batch",
+            "chathist",
+        );
         assert_eq!(replay(&h, &c, Some("chathist"), false), legacy);
         let short = row("short");
         assert_eq!(
@@ -1150,7 +1199,10 @@ mod tests {
             "@batch=chathist;msgid=dsc7;time=2023-11-14T22:13:20.000Z :a!a@dsc.local BATCH +ml"
         ));
         assert!(lines[0].ends_with(" draft/multiline #lab"));
-        assert!(lines[2].ends_with("PRIVMSG #lab :"), "blank kept: {lines:?}");
+        assert!(
+            lines[2].ends_with("PRIVMSG #lab :"),
+            "blank kept: {lines:?}"
+        );
         assert!(lines[4].starts_with(":a!a@dsc.local BATCH -ml"));
         assert!(!nested.trim_end().contains("\n\n"));
 
@@ -1172,6 +1224,38 @@ mod tests {
     }
 
     #[test]
+    fn replay_deleted_row_is_one_placeholder_line() {
+        let want = concat!(
+            "@msgid=dsc7;time=2023-11-14T22:13:20.000Z ",
+            ":a!a@dsc.local PRIVMSG #lab :[message deleted]"
+        );
+        // Stored blanked, as redact leaves it; also a row whose text was
+        // somehow kept (multiline, long): never split, never batched.
+        let long = "word ".repeat(180);
+        for text in ["", "one\n\ntwo", long.as_str()] {
+            let mut h = row(text);
+            h.deleted = true;
+            for (c, org_on) in [(full(), true), (caps(&["message-tags"]), false)] {
+                let out = replay(&h, &c, None, org_on);
+                assert_eq!(wire(&out), vec![want], "{text:?}");
+                assert!(!out.contains("BATCH"), "{out}");
+            }
+            let batched = replay(&h, &full(), Some("chathist"), true);
+            assert_eq!(
+                wire(&batched),
+                vec![format!("@batch=chathist;{}", &want[1..])]
+            );
+        }
+        // Without message-tags the placeholder still goes out (not skipped).
+        let mut h = row("");
+        h.deleted = true;
+        assert_eq!(
+            replay(&h, &HashSet::new(), None, true),
+            ":a!a@dsc.local PRIVMSG #lab :[message deleted]\r\n"
+        );
+    }
+
+    #[test]
     fn maximum_batch_is_one_outbox_entry_within_the_ws_buffer() {
         // 200 concat lines totalling max-bytes, a 30-byte nick and user, a
         // 50-byte channel, and a 4 KiB client tag block: one entry, < 64 KiB.
@@ -1179,7 +1263,10 @@ mod tests {
         let mut b = Batches::default();
         let c = full();
         let tags = format!("+big={}", "v".repeat(4090));
-        b.intercept(line(&format!("@{tags} BATCH +r draft/multiline {chan}")), &c);
+        b.intercept(
+            line(&format!("@{tags} BATCH +r draft/multiline {chan}")),
+            &c,
+        );
         let chunk = MAX_BYTES / MAX_LINES;
         for i in 0..MAX_LINES {
             let n = if i + 1 == MAX_LINES {
@@ -1187,9 +1274,16 @@ mod tests {
             } else {
                 chunk
             };
-            let concat = if i == 0 { "" } else { ";draft/multiline-concat" };
+            let concat = if i == 0 {
+                ""
+            } else {
+                ";draft/multiline-concat"
+            };
             let step = b.intercept(
-                line(&format!("@batch=r{concat} PRIVMSG {chan} :{}", "z".repeat(n))),
+                line(&format!(
+                    "@batch=r{concat} PRIVMSG {chan} :{}",
+                    "z".repeat(n)
+                )),
                 &c,
             );
             assert!(matches!(step, Step::Consumed), "{i}: {step:?}");
@@ -1198,12 +1292,19 @@ mod tests {
         assert_eq!(r.text.len(), MAX_BYTES);
         let p = format!("{0}!{0}@dsc.local", "n".repeat(30));
         let head = prepend_tag_block(
-            &prepend_tag(&opening(Some(&r), &p, "PRIVMSG", &chan, ""), "msgid", "dse-1-1"),
+            &prepend_tag(
+                &opening(Some(&r), &p, "PRIVMSG", &chan, ""),
+                "msgid",
+                "dse-1-1",
+            ),
             &tags,
         );
         let entry = close(Some(&r), head, &p);
         assert!(entry.len() < 64 * 1024, "{} bytes", entry.len());
-        for out in [adapt(&entry, &c, None), adapt(&entry, &HashSet::new(), None)] {
+        for out in [
+            adapt(&entry, &c, None),
+            adapt(&entry, &HashSet::new(), None),
+        ] {
             assert!(out.len() < 64 * 1024);
             assert!(wire(&out).iter().all(|l| !l.contains('\n')));
         }

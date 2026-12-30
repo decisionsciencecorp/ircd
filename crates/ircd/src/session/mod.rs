@@ -31,8 +31,8 @@ mod rename;
 use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
 use io::{read_line_outcome, session_deadline_at, sleep_until_deadline, IoEvent, LineOutcome};
 use message::{
-    channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_joins_on_auth,
-    log_join, log_membership, log_op, log_rename, relay_client_tags, Accepted,
+    channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_join, log_joins_on_auth,
+    log_membership, log_op, log_rename, relay_client_tags, Accepted,
 };
 use multiline::{Batches, Step};
 use register::{register_step, RegInput, RegStep};
@@ -1206,12 +1206,8 @@ where
                                         store.latest_async(chan.to_string(), lim).await
                                     {
                                         for h in rows {
-                                            let line = multiline::replay(
-                                                &h,
-                                                &enabled_caps,
-                                                None,
-                                                org_on,
-                                            );
+                                            let line =
+                                                multiline::replay(&h, &enabled_caps, None, org_on);
                                             writer.write_all(line.as_bytes()).await?;
                                         }
                                     }
@@ -1503,14 +1499,15 @@ where
                         };
                         let text = msg.params.get(1).map(String::as_str).unwrap_or("");
                         if target.starts_with('#') {
-                            let allowed = {
+                            let (allowed, hist) = {
                                 let g = shared.lock().await;
-                                match g.channel(target.as_str()) {
+                                let allowed = match g.channel(target.as_str()) {
                                     Some(ch) if crate::org::send_blocked(ch) => false,
                                     Some(ch) if ch.members.contains(&conn_id) => true,
                                     Some(ch) if !ch.mode_n => true,
                                     _ => false,
-                                }
+                                };
+                                (allowed, g.history_store())
                             };
                             if !allowed {
                                 writer
@@ -1546,6 +1543,21 @@ where
                                 let g = shared.lock().await;
                                 let _ = g.fanout_channel(target.as_str(), &line, conn_id);
                                 let _ = g.fanout_ids(&echo, &line);
+                            }
+                            // Org mode: after the delete is relayed and logged
+                            // as before, blank the author's own history row
+                            // (`dsc<id>` only). Never fails delivery.
+                            if let (Some(store), Some(id), Some(acc)) = (
+                                hist,
+                                crate::org::delete_target(org_on, msg.tags.as_deref()),
+                                account.as_deref(),
+                            ) {
+                                if let Err(e) = store
+                                    .redact_async(target.clone(), id, acc.to_string())
+                                    .await
+                                {
+                                    store.warn_redact_failed(target, id, &e);
+                                }
                             }
                         } else {
                             let resolved = {
@@ -1899,13 +1911,7 @@ where
                                     .await?;
                                 continue;
                             }
-                            log_membership(
-                                event_log.as_deref(),
-                                "KICK",
-                                &prefix,
-                                Some(acct),
-                                chan,
-                            );
+                            log_membership(event_log.as_deref(), "KICK", &prefix, Some(acct), chan);
                             writer.write_all(line.as_bytes()).await?;
                             continue;
                         }

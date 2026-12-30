@@ -675,11 +675,9 @@ async fn offline_kick_removes_member_account_and_op() {
                 .await
                 .unwrap();
             let mut carol = sync(&mut w2, &mut r2, "carol-kick").await;
-            w1.write_all(
-                b"KICK #lab ghost\r\nKICK #lab Bob :cleanup\r\nKICK #lab bob :again\r\n",
-            )
-            .await
-            .unwrap();
+            w1.write_all(b"KICK #lab ghost\r\nKICK #lab Bob :cleanup\r\nKICK #lab bob :again\r\n")
+                .await
+                .unwrap();
             let alice = sync(&mut w1, &mut r1, "alice-kick").await;
             carol.extend(read_until(&mut r2, |l| l.iter().any(|x| x.contains(" KICK "))).await);
             quit(&mut w1).await;
@@ -824,8 +822,16 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
         alice.iter().any(|l| l.ends_with(" 324 alice #lab :+ntA")),
         "{alice:?}"
     );
-    assert_eq!(count(&bob, " 404 bob #lab "), 2, "PRIVMSG + NOTICE: {bob:?}");
-    assert_eq!(count(&alice, " 404 alice #lab "), 2, "TAGMSG + PRIVMSG: {alice:?}");
+    assert_eq!(
+        count(&bob, " 404 bob #lab "),
+        2,
+        "PRIVMSG + NOTICE: {bob:?}"
+    );
+    assert_eq!(
+        count(&alice, " 404 alice #lab "),
+        2,
+        "TAGMSG + PRIVMSG: {alice:?}"
+    );
     assert_eq!(count(&alice, "blocked"), 0, "{alice:?}");
     assert_eq!(count(&bob, "blocked3"), 0, "{bob:?}");
     assert_eq!(count(&bob, "TAGMSG"), 0, "{bob:?}");
@@ -839,7 +845,8 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
     // JOIN, PRIVMSG before, JOIN, ARCHIVE: no records for refused sends.
     let recs = wait_records(&fx.log_path, 4).await;
     assert!(
-        recs.iter().all(|r| !r["text"].as_str().unwrap().contains("blocked")),
+        recs.iter()
+            .all(|r| !r["text"].as_str().unwrap().contains("blocked")),
         "{recs:?}"
     );
     let archive = recs
@@ -852,7 +859,11 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
 
     // Restart: the flag is persisted.
     let store = fx.org.clone().unwrap();
-    assert!(store.load().unwrap().iter().any(|c| c.name == "#lab" && c.archived));
+    assert!(store
+        .load()
+        .unwrap()
+        .iter()
+        .any(|c| c.name == "#lab" && c.archived));
     let shared2 = build_shared(&fx.cfg, fx.hist.clone(), None, Some(Arc::clone(&store)));
     assert!(shared2.lock().await.channel("#lab").unwrap().archived);
     let (alice, bob) = with_two_clients(
@@ -862,14 +873,17 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
             let _ = join(&mut w1, &mut r1, "#lab").await;
             login(&mut w2, &mut r2, "bob", BOB, "").await;
             let _ = join(&mut w2, &mut r2, "#lab").await;
-            w2.write_all(b"PRIVMSG #lab :still blocked\r\n").await.unwrap();
+            w2.write_all(b"PRIVMSG #lab :still blocked\r\n")
+                .await
+                .unwrap();
             let mut bob = sync(&mut w2, &mut r2, "b3").await;
             // Non-operator cannot unarchive.
             w2.write_all(b"MODE #lab -A\r\n").await.unwrap();
             bob.extend(sync(&mut w2, &mut r2, "not-op").await);
-            w1.write_all(b"MODE #lab -A\r\nMODE #lab\r\n").await.unwrap();
-            let mut alice =
-                read_until(&mut r1, |l| l.iter().any(|x| x.contains(" 324 "))).await;
+            w1.write_all(b"MODE #lab -A\r\nMODE #lab\r\n")
+                .await
+                .unwrap();
+            let mut alice = read_until(&mut r1, |l| l.iter().any(|x| x.contains(" 324 "))).await;
             bob.extend(read_until(&mut r2, |l| l.iter().any(|x| x.contains("MODE #lab -A"))).await);
             w2.write_all(b"PRIVMSG #lab :after\r\n").await.unwrap();
             bob.extend(sync(&mut w2, &mut r2, "sent").await);
@@ -1044,8 +1058,10 @@ async fn edit_is_relayed_and_logged_but_not_stored_in_history() {
     );
 
     let rows = fx.hist.as_ref().unwrap().latest("#lab", 10).unwrap();
-    let texts: Vec<&str> = rows.iter().map(|h| h.text.as_str()).collect();
-    assert_eq!(texts, ["orig"], "edit not appended to history");
+    assert_eq!(rows.len(), 1, "edit not appended to history");
+    // The author's delete in the same script blanks that original row.
+    assert!(rows[0].deleted, "author delete blanks the original row");
+    assert_eq!(rows[0].text, "");
 
     // JOIN alice, JOIN bob, PRIVMSG orig, PRIVMSG fixed, TAGMSG delete.
     let recs = wait_records(&fx.log_path, 5).await;
@@ -1164,12 +1180,16 @@ async fn session_ticket_signs_in_and_password_still_works() {
     })
     .await;
     assert!(
-        auth.iter().any(|l| l.contains("You are now logged in as alice")),
+        auth.iter()
+            .any(|l| l.contains("You are now logged in as alice")),
         "{auth:?}"
     );
     assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
     assert_eq!(count(&auth, " 904 "), 0, "{auth:?}");
-    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 alice ")),
+        "{welcome:?}"
+    );
 
     // The account password keeps working next to tickets.
     let (auth, welcome) = with_client(Arc::clone(&fx.shared), 62, |mut w, mut r| async move {
@@ -1180,7 +1200,10 @@ async fn session_ticket_signs_in_and_password_still_works() {
     })
     .await;
     assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
-    assert!(welcome.iter().any(|l| l.contains(" 001 bob ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 bob ")),
+        "{welcome:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1197,8 +1220,18 @@ async fn session_ticket_refused_when_forged_expired_or_misdirected() {
     let cases = [
         (63, "alice", plain("alice", &bad_sig), "bad signature"),
         (64, "alice", plain("alice", &expired), "expired"),
-        (65, "bob", plain("bob", &good), "ticket names another account"),
-        (66, "alice", plain("alice", &other_key), "signed with another secret"),
+        (
+            65,
+            "bob",
+            plain("bob", &good),
+            "ticket names another account",
+        ),
+        (
+            66,
+            "alice",
+            plain("alice", &other_key),
+            "signed with another secret",
+        ),
         (
             67,
             "ghost",
@@ -1207,11 +1240,15 @@ async fn session_ticket_refused_when_forged_expired_or_misdirected() {
         ),
     ];
     for (port, nick, payload, why) in cases {
-        let (auth, end) = with_client(Arc::clone(&fx.shared), port, move |mut w, mut r| async move {
-            let auth = sasl_try(&mut w, &mut r, nick, &payload).await;
-            let end = finish(&mut w, &mut r).await;
-            (auth, end)
-        })
+        let (auth, end) = with_client(
+            Arc::clone(&fx.shared),
+            port,
+            move |mut w, mut r| async move {
+                let auth = sasl_try(&mut w, &mut r, nick, &payload).await;
+                let end = finish(&mut w, &mut r).await;
+                (auth, end)
+            },
+        )
         .await;
         assert_eq!(count(&auth, " 904 "), 1, "{why}: {auth:?}");
         assert_eq!(count(&auth, " 903 "), 0, "{why}: {auth:?}");
@@ -1233,8 +1270,7 @@ async fn session_ticket_login_still_binds_nick_to_account() {
             w.write_all(b"CAP END\r\n").await.unwrap();
             let refused = read_until(&mut r, |l| l.iter().any(|x| x.contains(" 432 "))).await;
             w.write_all(b"NICK alice\r\n").await.unwrap();
-            let welcome =
-                read_until(&mut r, |l| l.iter().any(|x| x.contains(" 001 alice "))).await;
+            let welcome = read_until(&mut r, |l| l.iter().any(|x| x.contains(" 001 alice "))).await;
             quit(&mut w).await;
             (auth, refused, welcome)
         })
@@ -1245,7 +1281,10 @@ async fn session_ticket_login_still_binds_nick_to_account() {
         find(&refused, " 432 ").contains("account name (alice)"),
         "{refused:?}"
     );
-    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 alice ")),
+        "{welcome:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1282,11 +1321,15 @@ async fn revocation_nonce_invalidates_tickets_minted_without_it() {
     let stale_epoch = mint("alice", in_an_hour(), Some("epoch-1"));
     let current = mint("alice", in_an_hour(), Some("epoch-2"));
     for (port, ticket) in [(73, stale), (74, stale_epoch)] {
-        let auth = with_client(Arc::clone(&fx.shared), port, move |mut w, mut r| async move {
-            let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
-            let _ = finish(&mut w, &mut r).await;
-            auth
-        })
+        let auth = with_client(
+            Arc::clone(&fx.shared),
+            port,
+            move |mut w, mut r| async move {
+                let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
+                let _ = finish(&mut w, &mut r).await;
+                auth
+            },
+        )
         .await;
         assert_eq!(count(&auth, " 904 "), 1, "{auth:?}");
     }
@@ -1298,7 +1341,10 @@ async fn revocation_nonce_invalidates_tickets_minted_without_it() {
     })
     .await;
     assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
-    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 alice ")),
+        "{welcome:?}"
+    );
 }
 
 #[test]
@@ -1322,7 +1368,11 @@ fn startup_refuses_missing_or_loose_session_secret() {
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(err(&conf).contains("group/world"), "world-readable");
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(Config::load_file(&conf).unwrap().org.session_key().is_some());
+    assert!(Config::load_file(&conf)
+        .unwrap()
+        .org
+        .session_key()
+        .is_some());
 
     let nonce = nonce_path(&secret);
     std::fs::write(&nonce, b"epoch-2\n").unwrap();

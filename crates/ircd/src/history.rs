@@ -13,17 +13,25 @@
 //! therefore `dsc<id>` msgids) are kept. [`HistoryStore::redirect`] is set
 //! first, under the `Shared` lock, so an append to the old name that races the
 //! rename lands under the new name too.
+//!
+//! Org-mode deletes (`+dsc/delete`): [`HistoryStore::redact`] blanks the
+//! author's row in place (same id and `ts_ms`, `text = ''`, `deleted = 1`).
+//! Replay shows [`DELETED_PLACEHOLDER`]. The `deleted` column is added to an
+//! older table at open. The event log is never rewritten.
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
 use crate::fs_perms::{ensure_private_dir, ensure_private_file};
 use ircd_core::tags::unix_ms_to_rfc3339;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// At most one failed-delete warning per this many milliseconds.
+const REDACT_WARN_MS: i64 = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct HistMsg {
@@ -32,11 +40,26 @@ pub struct HistMsg {
     pub ts_ms: i64,
     pub prefix: String,
     pub text: String,
+    /// Blanked by an authorized `+dsc/delete` ([`HistoryStore::redact`]).
+    /// `text` is then empty; replay shows [`DELETED_PLACEHOLDER`].
+    pub deleted: bool,
 }
+
+/// Text replayed in place of a deleted row (`CHATHISTORY`, JOIN replay).
+pub const DELETED_PLACEHOLDER: &str = "[message deleted]";
 
 impl HistMsg {
     pub fn msgid(&self) -> String {
         format!("dsc{}", self.id)
+    }
+
+    /// The text replay sends: the stored text, or the placeholder when deleted.
+    pub fn shown_text(&self) -> &str {
+        if self.deleted {
+            DELETED_PLACEHOLDER
+        } else {
+            &self.text
+        }
     }
 
     pub fn tagged_privmsg(&self) -> String {
@@ -47,9 +70,16 @@ impl HistMsg {
             stamp,
             self.prefix,
             self.channel,
-            self.text
+            self.shown_text()
         )
     }
+}
+
+/// Whether the nick in `prefix` (the part before `!`) is `account`, ASCII
+/// case-insensitively. In org mode the nick is the account name.
+fn prefix_is_account(prefix: &str, account: &str) -> bool {
+    let nick = prefix.split_once('!').map_or(prefix, |(n, _)| n);
+    !account.is_empty() && nick.eq_ignore_ascii_case(account)
 }
 
 struct HistInner {
@@ -67,6 +97,8 @@ pub struct HistoryStore {
     max_total_rows: usize,
     /// Approximate live row count for global retention (C12).
     approx_total: AtomicU64,
+    /// Last failed-delete warning (unix ms; `i64::MIN` = never).
+    redact_warn: AtomicI64,
 }
 
 impl HistoryStore {
@@ -103,11 +135,13 @@ impl HistoryStore {
                 channel TEXT NOT NULL,
                 ts_ms INTEGER NOT NULL,
                 prefix TEXT NOT NULL,
-                text TEXT NOT NULL
+                text TEXT NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_hist_chan_id ON channel_history(channel, id);
              CREATE INDEX IF NOT EXISTS idx_hist_chan_ts ON channel_history(channel, ts_ms);",
         )?;
+        ensure_deleted_column(&db)?;
         Ok(Self {
             inner: Mutex::new(HistInner {
                 db,
@@ -117,7 +151,73 @@ impl HistoryStore {
             max_per_channel: max_per_channel.max(1),
             max_total_rows,
             approx_total: AtomicU64::new(0),
+            redact_warn: AtomicI64::new(i64::MIN),
         })
+    }
+
+    /// Apply an authorized `+dsc/delete` to row `id`: blank its text and mark
+    /// it deleted, keeping the row, its id, and its timestamp.
+    ///
+    /// Applies only when the row is in `channel` (after renames, with the
+    /// same key [`Self::append`] uses), the nick in its prefix is `account`
+    /// (ASCII case-insensitively), and it is not already deleted. Returns
+    /// whether a row changed.
+    pub fn redact(&self, channel: &str, id: i64, account: &str) -> Result<bool> {
+        let g = self.inner.lock().unwrap();
+        // Resolve under `inner`, as append does: a rename's row move runs under it.
+        let channel = self.resolve(channel);
+        let prefix: Option<String> =
+            g.db.prepare_cached(
+                "SELECT prefix FROM channel_history
+                 WHERE id = ?1 AND channel = ?2 AND deleted = 0",
+            )?
+            .query_row(params![id, channel], |row| row.get(0))
+            .optional()?;
+        match prefix {
+            Some(p) if prefix_is_account(&p, account) => {}
+            _ => return Ok(false),
+        }
+        let changed = g.db.execute(
+            "UPDATE channel_history SET text = '', deleted = 1
+             WHERE id = ?1 AND channel = ?2 AND deleted = 0",
+            params![id, channel],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// [`Self::redact`] on a blocking pool thread.
+    pub async fn redact_async(
+        self: &Arc<Self>,
+        channel: String,
+        id: i64,
+        account: String,
+    ) -> Result<bool> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.redact(&channel, id, &account))
+            .await
+            .context("history redact join")?
+    }
+
+    /// Log a failed [`Self::redact`] at most once per [`REDACT_WARN_MS`].
+    /// The delete itself was already delivered and logged.
+    pub fn warn_redact_failed(&self, channel: &str, id: i64, err: &anyhow::Error) {
+        let now = now_ms();
+        let prev = self.redact_warn.load(Ordering::Relaxed);
+        if prev != i64::MIN && now.saturating_sub(prev) < REDACT_WARN_MS {
+            return;
+        }
+        if self
+            .redact_warn
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            tracing::warn!(
+                channel = %channel,
+                msgid = %format!("dsc{id}"),
+                error = %err,
+                "history delete not applied; the original text stays in channel history"
+            );
+        }
     }
 
     pub fn append(&self, channel: &str, prefix: &str, text: &str) -> Result<HistMsg> {
@@ -177,6 +277,7 @@ impl HistoryStore {
             ts_ms,
             prefix: prefix.to_string(),
             text: text.to_string(),
+            deleted: false,
         })
     }
 
@@ -231,18 +332,10 @@ impl HistoryStore {
         let limit = limit.clamp(1, 200) as i64;
         let g = self.inner.lock().unwrap();
         let mut stmt = g.db.prepare_cached(
-            "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+            "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
              WHERE channel = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![channel, limit], |row| {
-            Ok(HistMsg {
-                id: row.get(0)?,
-                channel: row.get(1)?,
-                ts_ms: row.get(2)?,
-                prefix: row.get(3)?,
-                text: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![channel, limit], row_hist)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -284,7 +377,7 @@ impl HistoryStore {
         match bound {
             HistBound::None => {
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 ORDER BY id DESC LIMIT ?2",
                 )?;
                 for r in stmt.query_map(params![channel, limit], row_hist)? {
@@ -293,7 +386,7 @@ impl HistoryStore {
             }
             HistBound::MsgId(id) => {
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
                 )?;
                 for r in stmt.query_map(params![channel, id, limit], row_hist)? {
@@ -302,7 +395,7 @@ impl HistoryStore {
             }
             HistBound::TsMs(ts) => {
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 AND ts_ms < ?2 ORDER BY id DESC LIMIT ?3",
                 )?;
                 for r in stmt.query_map(params![channel, ts, limit], row_hist)? {
@@ -321,7 +414,7 @@ impl HistoryStore {
         match bound {
             HistBound::None => {
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 ORDER BY id ASC LIMIT ?2",
                 )?;
                 for r in stmt.query_map(params![channel, limit], row_hist)? {
@@ -330,7 +423,7 @@ impl HistoryStore {
             }
             HistBound::MsgId(id) => {
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
                 )?;
                 for r in stmt.query_map(params![channel, id, limit], row_hist)? {
@@ -339,7 +432,7 @@ impl HistoryStore {
             }
             HistBound::TsMs(ts) => {
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 AND ts_ms > ?2 ORDER BY id ASC LIMIT ?3",
                 )?;
                 for r in stmt.query_map(params![channel, ts, limit], row_hist)? {
@@ -386,7 +479,7 @@ impl HistoryStore {
                 let hi = x.max(y);
                 let g = self.inner.lock().unwrap();
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 AND id >= ?2 AND id <= ?3
                      ORDER BY id ASC LIMIT ?4",
                 )?;
@@ -401,7 +494,7 @@ impl HistoryStore {
                 let hi_ts = x.max(y);
                 let g = self.inner.lock().unwrap();
                 let mut stmt = g.db.prepare_cached(
-                    "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+                    "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
                      WHERE channel = ?1 AND ts_ms >= ?2 AND ts_ms <= ?3
                      ORDER BY id ASC LIMIT ?4",
                 )?;
@@ -419,7 +512,7 @@ impl HistoryStore {
     fn by_id(&self, channel: &str, id: i64) -> Result<Option<HistMsg>> {
         let g = self.inner.lock().unwrap();
         let mut stmt = g.db.prepare_cached(
-            "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+            "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
              WHERE channel = ?1 AND id = ?2 LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![channel, id], row_hist)?;
@@ -431,7 +524,7 @@ impl HistoryStore {
     fn nearest_ts(&self, channel: &str, ts: i64) -> Result<Option<HistMsg>> {
         let g = self.inner.lock().unwrap();
         let mut floor_stmt = g.db.prepare_cached(
-            "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+            "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
              WHERE channel = ?1 AND ts_ms <= ?2
              ORDER BY ts_ms DESC, id DESC LIMIT 1",
         )?;
@@ -440,7 +533,7 @@ impl HistoryStore {
             .next()
             .transpose()?;
         let mut ceil_stmt = g.db.prepare_cached(
-            "SELECT id, channel, ts_ms, prefix, text FROM channel_history
+            "SELECT id, channel, ts_ms, prefix, text, deleted FROM channel_history
              WHERE channel = ?1 AND ts_ms >= ?2
              ORDER BY ts_ms ASC, id ASC LIMIT 1",
         )?;
@@ -533,6 +626,34 @@ impl HistoryStore {
     }
 }
 
+/// Add `deleted` to a `channel_history` created before deletes were applied.
+fn ensure_deleted_column(db: &Connection) -> Result<()> {
+    let has = {
+        let mut stmt = db.prepare("PRAGMA table_info(channel_history)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for n in names {
+            if n? == "deleted" {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has {
+        db.execute_batch(
+            "ALTER TABLE channel_history ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn row_hist(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistMsg> {
     Ok(HistMsg {
         id: row.get(0)?,
@@ -540,6 +661,7 @@ fn row_hist(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistMsg> {
         ts_ms: row.get(2)?,
         prefix: row.get(3)?,
         text: row.get(4)?,
+        deleted: row.get::<_, i64>(5)? != 0,
     })
 }
 
@@ -842,13 +964,146 @@ mod tests {
         let store = Arc::new(HistoryStore::open(&dir.path().join("ra.db"), 10).unwrap());
         store.append("#a", "p", "hi").unwrap();
         assert_eq!(
-            store
-                .rename_async("#a".into(), "#b".into())
-                .await
-                .unwrap(),
+            store.rename_async("#a".into(), "#b".into()).await.unwrap(),
             1
         );
         assert_eq!(store.latest("#b", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn redact_blanks_only_the_authors_row_in_that_channel() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("rd.db"), 100).unwrap();
+        let a = store
+            .append("#c", "alice!alice@dsc.local", "secret")
+            .unwrap();
+        let b = store.append("#c", "bob!bob@dsc.local", "bob's").unwrap();
+        let other = store
+            .append("#d", "alice!alice@dsc.local", "elsewhere")
+            .unwrap();
+        assert!(!a.deleted);
+
+        // Not the author, wrong channel, missing row, empty account.
+        assert!(!store.redact("#c", b.id, "alice").unwrap());
+        assert!(!store.redact("#c", other.id, "alice").unwrap());
+        assert!(!store.redact("#c", 9_999, "alice").unwrap());
+        assert!(!store.redact("#c", a.id, "").unwrap());
+        assert!(!store.redact("#c", a.id, "alic").unwrap());
+        let rows = store.latest("#c", 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
+            ["secret", "bob's"]
+        );
+        assert!(rows.iter().all(|h| !h.deleted));
+        assert_eq!(store.latest("#d", 10).unwrap()[0].text, "elsewhere");
+
+        // The author (case-insensitive): blanked in place, id and time kept.
+        assert!(store.redact("#c", a.id, "ALICE").unwrap());
+        assert!(
+            !store.redact("#c", a.id, "alice").unwrap(),
+            "already deleted"
+        );
+        let rows = store.latest("#c", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].id, rows[0].ts_ms), (a.id, a.ts_ms));
+        assert!(rows[0].deleted);
+        assert_eq!(rows[0].text, "");
+        assert_eq!(rows[0].shown_text(), DELETED_PLACEHOLDER);
+        assert!(rows[0]
+            .tagged_privmsg()
+            .ends_with(" PRIVMSG #c :[message deleted]\r\n"));
+        assert_eq!(rows[1].text, "bob's");
+        // Every reader sees the flag.
+        for got in [
+            store.before("#c", HistBound::MsgId(b.id), 5).unwrap(),
+            store.after("#c", HistBound::None, 1).unwrap(),
+            store.around("#c", HistBound::MsgId(a.id), 3).unwrap(),
+            store
+                .between("#c", HistBound::MsgId(a.id), HistBound::MsgId(a.id), 3)
+                .unwrap(),
+        ] {
+            assert_eq!(got[0].id, a.id);
+            assert!(got[0].deleted && got[0].text.is_empty());
+        }
+    }
+
+    #[test]
+    fn redact_follows_renames() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("rr.db"), 100).unwrap();
+        let a = store.append("#old", "alice!a@h", "x").unwrap();
+        store.redirect("#old", "#new");
+        store.rename("#old", "#new").unwrap();
+        assert!(store.redact("#new", a.id, "alice").unwrap());
+        let b = store.append("#new", "alice!a@h", "y").unwrap();
+        // A delete addressed to the old name resolves to the new one.
+        assert!(store.redact("#old", b.id, "alice").unwrap());
+        assert!(store.latest("#new", 5).unwrap().iter().all(|h| h.deleted));
+    }
+
+    #[test]
+    fn open_adds_deleted_column_to_an_old_table() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE channel_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    ts_ms INTEGER NOT NULL,
+                    prefix TEXT NOT NULL,
+                    text TEXT NOT NULL
+                 );
+                 INSERT INTO channel_history (channel, ts_ms, prefix, text)
+                 VALUES ('#c', 1, 'alice!a@h', 'old row');",
+            )
+            .unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let store = HistoryStore::open(&path, 10).unwrap();
+        let rows = store.latest("#c", 5).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].deleted);
+        assert!(store.redact("#c", rows[0].id, "alice").unwrap());
+        drop(store);
+        // Reopening with the column present is a no-op.
+        let store = HistoryStore::open(&path, 10).unwrap();
+        assert!(store.latest("#c", 5).unwrap()[0].deleted);
+    }
+
+    #[tokio::test]
+    async fn redact_async_and_rate_limited_warning() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HistoryStore::open(&dir.path().join("ra2.db"), 10).unwrap());
+        let a = store.append("#c", "alice!a@h", "x").unwrap();
+        assert!(!store
+            .redact_async("#c".into(), a.id, "bob".into())
+            .await
+            .unwrap());
+        assert!(store
+            .redact_async("#c".into(), a.id, "alice".into())
+            .await
+            .unwrap());
+        let err = anyhow::anyhow!("disk full");
+        store.warn_redact_failed("#c", a.id, &err);
+        let first = store.redact_warn.load(Ordering::Relaxed);
+        assert_ne!(first, i64::MIN);
+        store.warn_redact_failed("#c", a.id, &err);
+        assert_eq!(
+            store.redact_warn.load(Ordering::Relaxed),
+            first,
+            "suppressed"
+        );
+    }
+
+    #[test]
+    fn prefix_account_match() {
+        assert!(prefix_is_account("Alice!a@h", "alice"));
+        assert!(prefix_is_account("alice", "ALICE"));
+        assert!(!prefix_is_account("alice2!a@h", "alice"));
+        assert!(!prefix_is_account("!a@h", ""));
     }
 
     #[test]

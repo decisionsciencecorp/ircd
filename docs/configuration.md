@@ -121,7 +121,7 @@ path = "./data/org.sqlite3"
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `enabled` | `false` | `true` requires SASL, binds each nick to its account, makes channels persistent, lets ops `KICK` offline member accounts and archive channels read-only (`+A`), accepts DMs to offline accounts (with `[event_log]` on), and routes `+dsc/edit` messages outside history. |
+| `enabled` | `false` | `true` requires SASL, binds each nick to its account, makes channels persistent, lets ops `KICK` offline member accounts and archive channels read-only (`+A`), accepts DMs to offline accounts (with `[event_log]` on), routes `+dsc/edit` messages outside history, and applies the author's channel `+dsc/delete` to history (`[message deleted]` on replay). |
 | `path` | `./data/org.sqlite3` | SQLite file for persistent channels. Created `0600` if missing. Parent directory is created or set to `0700`. |
 | `session_secret_file` | unset | HMAC-SHA256 key for SASL session tickets ([protocol.md § Session tickets](protocol.md#session-tickets)). Unset: SASL accepts only account passwords. |
 

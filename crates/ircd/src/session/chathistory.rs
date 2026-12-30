@@ -211,6 +211,7 @@ mod tests {
             ts_ms: 1_700_000_000_000,
             prefix: "n!u@h".into(),
             text: "hi".into(),
+            deleted: false,
         }];
         emit_history_batch(&mut writer, "srv", &rows, &caps, false)
             .await
@@ -248,6 +249,7 @@ mod tests {
             ts_ms: 1000,
             prefix: "a!b@c".into(),
             text: "z".into(),
+            deleted: false,
         }];
         emit_history_batch(&mut writer, "srv", &rows, &caps, false)
             .await
