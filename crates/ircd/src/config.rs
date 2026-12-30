@@ -249,6 +249,11 @@ pub struct HistorySection {
     pub max_total_rows: usize,
     #[serde(default = "default_hist_replay")]
     pub auto_replay_on_join: usize,
+    /// Remove channel history rows older than this many days (0 = keep
+    /// forever). Swept at startup, before listeners bind, then hourly. The
+    /// row caps above still apply; whichever removes a row first wins.
+    #[serde(default)]
+    pub max_age_days: u32,
 }
 
 fn default_true() -> bool {
@@ -277,6 +282,7 @@ impl Default for HistorySection {
             max_per_channel: default_hist_max(),
             max_total_rows: 0,
             auto_replay_on_join: default_hist_replay(),
+            max_age_days: 0,
         }
     }
 }
@@ -564,6 +570,45 @@ enabled = false
     }
 
     #[test]
+    fn history_max_age_days_defaults_to_keep_forever_and_parses() {
+        assert_eq!(Config::default().history.max_age_days, 0);
+
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "age.test"
+
+[history]
+max_per_channel = 500
+max_age_days = 90
+"#
+        )
+        .unwrap();
+        let c = Config::load_file(f.path()).unwrap();
+        assert_eq!(c.history.max_age_days, 90);
+        assert_eq!(c.history.max_per_channel, 500, "caps unchanged beside it");
+
+        let mut f = NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"
+[server]
+name = "age.test"
+
+[history]
+max_age_days = -1
+"#
+        )
+        .unwrap();
+        assert!(
+            Config::load_file(f.path()).is_err(),
+            "a negative age is a config error, not keep-forever"
+        );
+    }
+
+    #[test]
     fn event_log_defaults_off_and_section_parses() {
         let c = Config::default();
         assert!(!c.event_log.enabled);
@@ -699,7 +744,10 @@ session_secret_file = {secret:?}
         let c = Config::load_file(f.path()).unwrap();
         assert_eq!(c.org.session_secret_file.as_deref(), Some(secret.as_path()));
         assert!(c.org.session_key().is_some());
-        assert!(!format!("{c:?}").contains("[5, 5"), "key bytes not in Debug");
+        assert!(
+            !format!("{c:?}").contains("[5, 5"),
+            "key bytes not in Debug"
+        );
 
         // Org off: the file is never read and tickets stay off.
         fs::remove_file(&secret).unwrap();

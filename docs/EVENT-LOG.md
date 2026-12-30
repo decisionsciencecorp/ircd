@@ -254,7 +254,7 @@ No `fsync` per record in v1. Records reach the kernel on each write; a power los
 
 ## 8. Rotation and size
 
-v1 policy: **no rotation, no size cap, no retention.** The file grows until an operator acts.
+v1 policy: **no rotation, no size cap, no retention.** The file grows until an operator acts. `[history] max_age_days` does not change this: it expires SQLite rows, and the log keeps the same messages (section 10).
 
 - To truncate or archive, **stop the daemon first**, then move, compress, or truncate the file, then start it. The daemon recreates the file `0600` if it is gone.
 - Do not truncate or rename the file while the daemon runs. The daemon keeps its descriptor open, so a renamed file keeps receiving writes under its old name. A live truncate, including `logrotate` `copytruncate`, races the writer and can lose records written between the copy and the cut, and a sidecar mid-read cannot tell which.
@@ -347,7 +347,7 @@ The two stores are independent and both may be on.
 | Stores | Channel `PRIVMSG` only | Channel and nick `PRIVMSG`, `NOTICE`, `TAGMSG`; account `JOIN` / `PART` / `KICK`; org `ARCHIVE` / `UNARCHIVE`, `OP` / `DEOP`, `RENAME` |
 | Client tags | Not stored | Stored (`tags`) |
 | Readers | The daemon (`CHATHISTORY`, JOIN replay) | Sidecars only |
-| Retention | `max_per_channel`, `max_total_rows` | None in v1 |
+| Retention | `max_per_channel`, `max_total_rows`, and `max_age_days` (rows older than N days are removed) | None. The log keeps every line, including messages `[history]` has expired |
 | Default | On | Off |
 | Open failure | Warn, run without history | Refuse to start |
 
@@ -358,6 +358,7 @@ The two stores are independent and both may be on.
 - `CHATHISTORY` does not read the log and cannot resolve a `dse` msgid. DMs, notices, and tag-only messages remain unavailable through `CHATHISTORY`. Serving them to clients is a sidecar's job, not the daemon's.
 - `[history] enabled = false` with `[event_log] enabled = true` is valid. Every record then has a `dse` msgid.
 - An org-mode `RENAME` moves the channel's SQLite rows to the new name and keeps their ids. A `dsc` msgid written under the old name stays valid. `CHATHISTORY` serves it under the new name.
+- `[history] max_age_days` removes old SQLite rows only ([configuration.md](configuration.md#age-retention-max_age_days)). The daemon never rewrites, truncates, or compacts the log, and writes no record when a row expires. A `dsc` msgid in the log may therefore name a row `CHATHISTORY` no longer serves. A sidecar that wants the same window applies it on its own clock to the record's `ts`; nothing in the log tells it.
 
 ## 11. Sidecar contract
 

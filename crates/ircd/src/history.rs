@@ -13,17 +13,50 @@
 //! therefore `dsc<id>` msgids) are kept. [`HistoryStore::redirect`] is set
 //! first, under the `Shared` lock, so an append to the old name that races the
 //! rename lands under the new name too.
+//!
+//! Age retention (`[history] max_age_days`): [`HistoryStore::expire_before`]
+//! removes rows whose `ts_ms` is older than a cutoff, in batches of
+//! [`EXPIRE_BATCH`], releasing the store lock between batches. Expired rows are
+//! deleted, not marked: this is not a user delete and leaves no placeholder.
+//! [`ExpirySweeper`] runs it once at startup and then every
+//! [`EXPIRE_INTERVAL`]. The event log is never touched.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use crate::fs_perms::{ensure_private_dir, ensure_private_file};
 use ircd_core::tags::unix_ms_to_rfc3339;
 use rusqlite::{params, Connection};
+
+/// Rows removed per expiry `DELETE`. The store lock is released between
+/// batches so appends and queries are not held up by a large sweep.
+pub const EXPIRE_BATCH: usize = 5000;
+/// Time between age sweeps after the startup sweep.
+pub const EXPIRE_INTERVAL: Duration = Duration::from_secs(3600);
+/// A sweep that keeps failing warns at most this often.
+const EXPIRE_WARN_INTERVAL_MS: i64 = 6 * 3600 * 1000;
+const DAY_MS: i64 = 86_400_000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Oldest `ts_ms` kept under `max_age_days`, or `None` when it is `0`
+/// (keep forever). Rows with `ts_ms` strictly below the cutoff expire.
+pub fn age_cutoff_ms(now_ms: i64, max_age_days: u32) -> Option<i64> {
+    if max_age_days == 0 {
+        return None;
+    }
+    Some(now_ms.saturating_sub(i64::from(max_age_days) * DAY_MS))
+}
 
 #[derive(Debug, Clone)]
 pub struct HistMsg {
@@ -106,7 +139,8 @@ impl HistoryStore {
                 text TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_hist_chan_id ON channel_history(channel, id);
-             CREATE INDEX IF NOT EXISTS idx_hist_chan_ts ON channel_history(channel, ts_ms);",
+             CREATE INDEX IF NOT EXISTS idx_hist_chan_ts ON channel_history(channel, ts_ms);
+             CREATE INDEX IF NOT EXISTS idx_hist_ts ON channel_history(ts_ms);",
         )?;
         Ok(Self {
             inner: Mutex::new(HistInner {
@@ -121,10 +155,7 @@ impl HistoryStore {
     }
 
     pub fn append(&self, channel: &str, prefix: &str, text: &str) -> Result<HistMsg> {
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let ts_ms = now_ms();
         let mut g = self.inner.lock().unwrap();
         // Resolve under `inner`: a rename's row move also runs under it.
         let resolved = self.resolve(channel);
@@ -178,6 +209,56 @@ impl HistoryStore {
             prefix: prefix.to_string(),
             text: text.to_string(),
         })
+    }
+
+    /// Remove every row with `ts_ms < cutoff_ms`, across all channels, in
+    /// batches of [`EXPIRE_BATCH`]. Returns the number of rows removed.
+    ///
+    /// Rows are deleted, never marked deleted. Ids only grow, so a later
+    /// `CHATHISTORY` selector naming an expired msgid still works as a bound.
+    /// The per-channel and global counts are reset as the global prune does.
+    pub fn expire_before(&self, cutoff_ms: i64) -> Result<usize> {
+        self.expire_before_batched(cutoff_ms, EXPIRE_BATCH)
+    }
+
+    fn expire_before_batched(&self, cutoff_ms: i64, batch: usize) -> Result<usize> {
+        let batch = batch.max(1);
+        let mut total = 0usize;
+        loop {
+            // One batch per lock hold; appends interleave between batches.
+            let removed = {
+                let mut g = self.inner.lock().unwrap();
+                let removed = {
+                    let mut stmt = g.db.prepare_cached(
+                        "DELETE FROM channel_history WHERE id IN (
+                            SELECT id FROM channel_history WHERE ts_ms < ?1 LIMIT ?2
+                         )",
+                    )?;
+                    stmt.execute(params![cutoff_ms, batch as i64])?
+                };
+                if removed > 0 {
+                    g.chan_counts.clear();
+                    let _ = self.approx_total.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(removed as u64)),
+                    );
+                }
+                removed
+            };
+            total = total.saturating_add(removed);
+            if removed < batch {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// [`Self::expire_before`] on a blocking pool thread.
+    pub async fn expire_before_async(self: &Arc<Self>, cutoff_ms: i64) -> Result<usize> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.expire_before(cutoff_ms))
+            .await
+            .context("history expire join")?
     }
 
     /// Current name for `channel` after any renames (itself when none).
@@ -533,6 +614,96 @@ impl HistoryStore {
     }
 }
 
+/// Runs the `[history] max_age_days` sweep: once at startup, then hourly.
+///
+/// A failed sweep never stops the server or delays delivery. It logs a
+/// warning (at most once per six hours while failures continue) and the next
+/// sweep tries again.
+pub struct ExpirySweeper {
+    store: Arc<HistoryStore>,
+    max_age_days: u32,
+    last_warn_ms: Option<i64>,
+    failures: u64,
+}
+
+impl ExpirySweeper {
+    /// `None` when `max_age_days` is `0` (keep forever): nothing to run.
+    pub fn new(store: Arc<HistoryStore>, max_age_days: u32) -> Option<Self> {
+        (max_age_days > 0).then_some(Self {
+            store,
+            max_age_days,
+            last_warn_ms: None,
+            failures: 0,
+        })
+    }
+
+    /// One sweep against the current time. Returns rows removed (0 on error).
+    pub async fn sweep(&mut self) -> usize {
+        self.sweep_at(now_ms()).await
+    }
+
+    async fn sweep_at(&mut self, now: i64) -> usize {
+        let Some(cutoff) = age_cutoff_ms(now, self.max_age_days) else {
+            return 0;
+        };
+        match self.store.expire_before_async(cutoff).await {
+            Ok(removed) => {
+                if self.failures > 0 {
+                    tracing::info!(
+                        failures = self.failures,
+                        "history retention sweep recovered"
+                    );
+                }
+                self.failures = 0;
+                self.last_warn_ms = None;
+                if removed > 0 {
+                    tracing::info!(
+                        removed,
+                        max_age_days = self.max_age_days,
+                        "history retention removed expired rows"
+                    );
+                }
+                removed
+            }
+            Err(e) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.warn_due(now) {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        failures = self.failures,
+                        "history retention sweep failed; will retry"
+                    );
+                }
+                0
+            }
+        }
+    }
+
+    fn warn_due(&mut self, now: i64) -> bool {
+        match self.last_warn_ms {
+            Some(prev) if now.saturating_sub(prev) < EXPIRE_WARN_INTERVAL_MS => false,
+            _ => {
+                self.last_warn_ms = Some(now);
+                true
+            }
+        }
+    }
+
+    /// Sweep every [`EXPIRE_INTERVAL`], starting one interval from now (the
+    /// caller has already run the startup sweep). Runs until the runtime stops.
+    pub fn spawn_hourly(mut self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + EXPIRE_INTERVAL;
+            let mut tick = tokio::time::interval_at(start, EXPIRE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                self.sweep().await;
+            }
+        })
+    }
+}
+
 fn row_hist(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistMsg> {
     Ok(HistMsg {
         id: row.get(0)?,
@@ -842,10 +1013,7 @@ mod tests {
         let store = Arc::new(HistoryStore::open(&dir.path().join("ra.db"), 10).unwrap());
         store.append("#a", "p", "hi").unwrap();
         assert_eq!(
-            store
-                .rename_async("#a".into(), "#b".into())
-                .await
-                .unwrap(),
+            store.rename_async("#a".into(), "#b".into()).await.unwrap(),
             1
         );
         assert_eq!(store.latest("#b", 5).unwrap().len(), 1);
@@ -878,5 +1046,330 @@ mod tests {
             .around("#c", HistBound::TsMs(a.ts_ms - 1_000_000), 2)
             .unwrap()
             .is_empty());
+    }
+
+    // ---- Age retention (`[history] max_age_days`) ----
+
+    /// Set one row's `ts_ms`, as if it had been accepted at that time.
+    fn backdate(store: &HistoryStore, id: i64, ts_ms: i64) {
+        let g = store.inner.lock().unwrap();
+        let n =
+            g.db.execute(
+                "UPDATE channel_history SET ts_ms = ?1 WHERE id = ?2",
+                params![ts_ms, id],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "row {id} exists");
+    }
+
+    fn ids(rows: &[HistMsg]) -> Vec<i64> {
+        rows.iter().map(|h| h.id).collect()
+    }
+
+    fn row_count(store: &HistoryStore) -> i64 {
+        let g = store.inner.lock().unwrap();
+        g.db.query_row("SELECT COUNT(*) FROM channel_history", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn age_cutoff_off_at_zero_and_never_overflows() {
+        assert_eq!(age_cutoff_ms(1_000_000_000_000, 0), None);
+        assert_eq!(
+            age_cutoff_ms(1_000_000_000_000, 1),
+            Some(1_000_000_000_000 - DAY_MS)
+        );
+        assert_eq!(
+            age_cutoff_ms(1_000_000_000_000, 30),
+            Some(1_000_000_000_000 - 30 * DAY_MS)
+        );
+        // Larger than the epoch: a negative cutoff, so nothing expires.
+        let huge = age_cutoff_ms(1_000_000_000_000, u32::MAX).unwrap();
+        assert!(huge < 0);
+    }
+
+    #[test]
+    fn ts_index_exists() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("ix.db"), 10).unwrap();
+        let g = store.inner.lock().unwrap();
+        let n: i64 =
+            g.db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_hist_ts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn expire_before_removes_only_older_rows_and_keeps_msgids() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("ex.db"), 100).unwrap();
+        let a: Vec<HistMsg> = (0..6)
+            .map(|i| store.append("#a", "p", &format!("a{i}")).unwrap())
+            .collect();
+        let b: Vec<HistMsg> = (0..2)
+            .map(|i| store.append("#b", "p", &format!("b{i}")).unwrap())
+            .collect();
+        let cutoff = 1_000_000;
+        backdate(&store, a[0].id, 10);
+        backdate(&store, a[1].id, 20);
+        backdate(&store, a[2].id, cutoff - 1);
+        backdate(&store, b[0].id, 30);
+        // Exactly at the cutoff is kept: only `ts_ms < cutoff` expires.
+        backdate(&store, a[3].id, cutoff);
+
+        assert_eq!(store.expire_before(cutoff).unwrap(), 4);
+        let left = store.latest("#a", 100).unwrap();
+        assert_eq!(ids(&left), vec![a[3].id, a[4].id, a[5].id]);
+        assert_eq!(
+            left.iter().map(HistMsg::msgid).collect::<Vec<_>>(),
+            vec![a[3].msgid(), a[4].msgid(), a[5].msgid()],
+            "survivors keep their msgids"
+        );
+        assert_eq!(left[1].text, "a4", "survivor text untouched");
+        assert_eq!(ids(&store.latest("#b", 100).unwrap()), vec![b[1].id]);
+        // Removed, not marked: no row and no placeholder text remain.
+        assert_eq!(row_count(&store), 4);
+        {
+            let g = store.inner.lock().unwrap();
+            let n: i64 =
+                g.db.query_row(
+                    "SELECT COUNT(*) FROM channel_history WHERE text LIKE '%deleted%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+        // A second sweep at the same cutoff is a no-op.
+        assert_eq!(store.expire_before(cutoff).unwrap(), 0);
+    }
+
+    #[test]
+    fn expire_runs_in_bounded_batches_until_done() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("bt.db"), 100).unwrap();
+        let rows: Vec<HistMsg> = (0..7)
+            .map(|i| store.append(&format!("#c{}", i % 3), "p", "x").unwrap())
+            .collect();
+        for h in &rows[..5] {
+            backdate(&store, h.id, 1);
+        }
+        // Batch of 2 → batches of 2, 2, 1.
+        assert_eq!(store.expire_before_batched(100, 2).unwrap(), 5);
+        assert_eq!(row_count(&store), 2);
+        // An exact multiple ends on an empty batch.
+        for h in &rows[5..] {
+            backdate(&store, h.id, 1);
+        }
+        assert_eq!(store.expire_before_batched(100, 2).unwrap(), 2);
+        assert_eq!(row_count(&store), 0);
+        // Batch size 0 is treated as 1, never an endless loop.
+        assert_eq!(store.expire_before_batched(100, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn queries_after_expiry_serve_only_survivors() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("qx.db"), 100).unwrap();
+        let rows: Vec<HistMsg> = (0..6)
+            .map(|i| store.append("#q", "p", &format!("{i}")).unwrap())
+            .collect();
+        store.append("#gone", "p", "old only").unwrap();
+        let gone_id = store.latest("#gone", 1).unwrap()[0].id;
+        for h in &rows[..3] {
+            backdate(&store, h.id, 5);
+        }
+        backdate(&store, gone_id, 5);
+        assert_eq!(store.expire_before(100).unwrap(), 4);
+        let survivors = vec![rows[3].id, rows[4].id, rows[5].id];
+
+        assert_eq!(ids(&store.latest("#q", 50).unwrap()), survivors);
+        // BEFORE a survivor or an expired msgid: nothing older comes back.
+        assert!(store
+            .before("#q", HistBound::MsgId(rows[3].id), 50)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .before("#q", HistBound::MsgId(rows[2].id), 50)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ids(&store.before("#q", HistBound::None, 50).unwrap()),
+            survivors
+        );
+        // AFTER an expired msgid still works as a bound.
+        assert_eq!(
+            ids(&store.after("#q", HistBound::MsgId(rows[0].id), 50).unwrap()),
+            survivors
+        );
+        // AROUND an expired pivot: the surviving neighbours, no pivot.
+        let around = store
+            .around("#q", HistBound::MsgId(rows[2].id), 10)
+            .unwrap();
+        assert_eq!(ids(&around), survivors);
+        // AROUND an old timestamp: nearest surviving rows only.
+        let around_ts = store.around("#q", HistBound::TsMs(5), 10).unwrap();
+        assert!(around_ts.iter().all(|h| survivors.contains(&h.id)));
+        // BETWEEN spanning the expired range returns only survivors.
+        let between = store
+            .between(
+                "#q",
+                HistBound::MsgId(rows[0].id),
+                HistBound::MsgId(rows[5].id),
+                50,
+            )
+            .unwrap();
+        assert_eq!(ids(&between), survivors);
+        // TARGETS no longer lists a channel with no surviving rows.
+        let targets = store.channels_with_history(50).unwrap();
+        assert_eq!(
+            targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
+            vec!["#q"]
+        );
+    }
+
+    #[test]
+    fn size_caps_still_apply_alongside_age() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("cap.db"), 5).unwrap();
+        let first: Vec<HistMsg> = (0..10)
+            .map(|i| store.append("#c", "p", &format!("f{i}")).unwrap())
+            .collect();
+        // The cap removed the oldest five before any age sweep.
+        assert_eq!(ids(&store.latest("#c", 50).unwrap()), ids(&first[5..]));
+        backdate(&store, first[5].id, 1);
+        backdate(&store, first[6].id, 1);
+        assert_eq!(store.expire_before(100).unwrap(), 2);
+        assert_eq!(store.latest("#c", 50).unwrap().len(), 3);
+        // Counts were reset as the global prune does; the cap still holds
+        // once it is next exceeded.
+        let more: Vec<HistMsg> = (0..6)
+            .map(|i| store.append("#c", "p", &format!("m{i}")).unwrap())
+            .collect();
+        assert_eq!(ids(&store.latest("#c", 50).unwrap()), ids(&more[1..]));
+
+        // Global cap with age on: still enforced.
+        let gpath = dir.path().join("gcap.db");
+        let store = HistoryStore::open_with_retention(&gpath, 100, 4).unwrap();
+        let rows: Vec<HistMsg> = (0..4)
+            .map(|i| store.append(&format!("#g{}", i % 2), "p", "x").unwrap())
+            .collect();
+        backdate(&store, rows[0].id, 1);
+        assert_eq!(store.expire_before(100).unwrap(), 1);
+        for i in 0..10 {
+            store.append(&format!("#g{}", i % 2), "p", "y").unwrap();
+        }
+        assert!(row_count(&store) <= 4, "global cap still applies");
+    }
+
+    #[test]
+    fn renamed_channel_rows_expire_by_their_own_ts() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("rx.db"), 100).unwrap();
+        let old = store.append("#old", "p", "before rename, old").unwrap();
+        let kept = store.append("#old", "p", "before rename, new").unwrap();
+        backdate(&store, old.id, 1);
+        store.redirect("#old", "#new");
+        assert_eq!(store.rename("#old", "#new").unwrap(), 2);
+        let after = store.append("#new", "p", "after rename").unwrap();
+        // The rename did not restart the clock: the old row still expires.
+        assert_eq!(store.expire_before(100).unwrap(), 1);
+        let rows = store.latest("#new", 10).unwrap();
+        assert_eq!(ids(&rows), vec![kept.id, after.id]);
+        assert_eq!(rows[0].msgid(), kept.msgid());
+        assert!(store.latest("#old", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expire_before_async_roundtrip() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HistoryStore::open(&dir.path().join("xa.db"), 10).unwrap());
+        let h = store.append("#c", "p", "x").unwrap();
+        store.append("#c", "p", "y").unwrap();
+        backdate(&store, h.id, 1);
+        assert_eq!(store.expire_before_async(100).await.unwrap(), 1);
+        assert_eq!(store.latest("#c", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweeper_off_at_zero_and_sweeps_by_days() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HistoryStore::open(&dir.path().join("sw.db"), 10).unwrap());
+        assert!(ExpirySweeper::new(Arc::clone(&store), 0).is_none());
+
+        let now = now_ms();
+        let ancient = store.append("#c", "p", "ancient").unwrap();
+        let two_days = store.append("#c", "p", "two days").unwrap();
+        let fresh = store.append("#c", "p", "fresh").unwrap();
+        backdate(&store, ancient.id, 0);
+        backdate(&store, two_days.id, now - 2 * DAY_MS);
+
+        let mut sweeper = ExpirySweeper::new(Arc::clone(&store), 3).unwrap();
+        assert_eq!(
+            sweeper.sweep_at(now).await,
+            1,
+            "3 days: only the ancient row"
+        );
+        let mut sweeper = ExpirySweeper::new(Arc::clone(&store), 1).unwrap();
+        assert_eq!(sweeper.sweep().await, 1, "1 day: the two-day row too");
+        assert_eq!(ids(&store.latest("#c", 10).unwrap()), vec![fresh.id]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hourly_task_waits_an_interval_then_sweeps() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HistoryStore::open(&dir.path().join("hr.db"), 10).unwrap());
+        let h = store.append("#c", "p", "old").unwrap();
+        store.append("#c", "p", "new").unwrap();
+        backdate(&store, h.id, 1);
+        let task = ExpirySweeper::new(Arc::clone(&store), 1)
+            .unwrap()
+            .spawn_hourly();
+        // The startup sweep is the caller's; the task does not sweep at once.
+        tokio::time::sleep(EXPIRE_INTERVAL - Duration::from_secs(1)).await;
+        assert_eq!(row_count(&store), 2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut left = row_count(&store);
+        for _ in 0..200 {
+            if left == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            left = row_count(&store);
+        }
+        assert_eq!(left, 1, "hourly sweep removed the old row");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn sweeper_failure_warns_rate_limited_and_returns_zero() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HistoryStore::open(&dir.path().join("sf.db"), 10).unwrap());
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .db
+            .execute_batch("DROP TABLE channel_history;")
+            .unwrap();
+        let mut sweeper = ExpirySweeper::new(Arc::clone(&store), 1).unwrap();
+        let t0 = 10 * DAY_MS;
+        assert_eq!(sweeper.sweep_at(t0).await, 0);
+        assert_eq!(sweeper.failures, 1);
+        assert_eq!(sweeper.last_warn_ms, Some(t0), "first failure warns");
+        assert_eq!(sweeper.sweep_at(t0 + 3_600_000).await, 0);
+        assert_eq!(sweeper.failures, 2);
+        assert_eq!(sweeper.last_warn_ms, Some(t0), "an hour later: suppressed");
+        let later = t0 + EXPIRE_WARN_INTERVAL_MS;
+        assert_eq!(sweeper.sweep_at(later).await, 0);
+        assert_eq!(
+            sweeper.last_warn_ms,
+            Some(later),
+            "warns again after the interval"
+        );
     }
 }

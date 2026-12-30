@@ -104,6 +104,7 @@ Do **not** advertise a new cap in the same commit that leaves behavior incomplet
 | BEFORE / AFTER / AROUND / BETWEEN / TARGETS | PASS | F3 |
 | msgid / timestamp refs | PASS | F3 |
 | Suppress JOIN auto-replay when negotiated | PASS | F3 |
+| Age retention (`[history] max_age_days`): expired rows absent from LATEST / BEFORE / AROUND / TARGETS and JOIN replay; survivors keep msgids; `0` changes nothing | PASS | `retention_e2e`, `history::tests::expire_*` |
 | Batch type vocabulary | PASS (`draft/chathistory` + `@batch=`; org mode adds `draft/multiline`, nested inside `draft/chathistory` on replay) | F2b / F3 |
 
 ---
@@ -177,4 +178,4 @@ When a row changes:
 2. Update [protocol.md](protocol.md) if a command, mode, numeric, or capability changed for a client author.
 3. If the row is a newly advertised capability, extend the curated `-k` list in [IRCTEST.md](IRCTEST.md) once that upstream case is green. Do not paper over it with a marker exclusion.
 
-User modes are the open **PARTIAL**. Everything else in the client tables above is **PASS** or an explicit **NON-GOAL**.
+User modes is the open **PARTIAL** row. Everything else in the client tables above is **PASS** or an explicit **NON-GOAL**.

@@ -51,6 +51,9 @@ enabled = true
 path = "./data/history.sqlite3"
 max_per_channel = 1000
 auto_replay_on_join = 50
+# Remove rows older than this many days (0 = keep forever). See
+# docs/configuration.md. Expired rows stay in the event log.
+max_age_days = 0
 
 # Local append-only NDJSON event log for sidecars. See docs/EVENT-LOG.md.
 # Holds direct messages: off by default. When enabled, the file must be 0600

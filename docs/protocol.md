@@ -211,6 +211,8 @@ The client must be on the channel. Replies are normal `PRIVMSG` lines. If the cl
 
 JOIN auto-replay sends the last `auto_replay_on_join` messages (default 50, max 200) to a joining client who did **not** negotiate `draft/chathistory`.
 
+History can end early. Besides the row caps, an operator may set `[history] max_age_days`, and rows older than that are removed ([configuration.md](configuration.md#age-retention-max_age_days)). A removed row is simply absent: no placeholder line, and a channel with no rows left is not in `TARGETS`. A `msgid` you kept for a removed row still works as a selector bound; `AROUND` it returns the surviving neighbours. The server does not tell connected clients when rows expire.
+
 ## Message tags
 
 With `message-tags`, a client may send tags on `PRIVMSG`, `NOTICE`, and `TAGMSG`. Client-only tags (the name starts with `+`) are relayed to other clients. The server adds `time` (when `server-time` is on), `account` on `PRIVMSG` and `TAGMSG` (when `account-tag` is on and the sender authenticated), and `batch` on history playback.

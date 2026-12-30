@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use ircd::admission;
 use ircd::config::{self, Config};
 use ircd::event_log::EventLog;
-use ircd::history::HistoryStore;
+use ircd::history::{ExpirySweeper, HistoryStore};
 use ircd::org::OrgStore;
 use ircd::session;
 use ircd::state::Shared;
@@ -215,6 +215,19 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    // Age retention: sweep once before any listener binds, so nothing past
+    // the window is ever served, then hourly. A failure only warns.
+    if let Some(store) = &history {
+        if let Some(mut sweeper) = ExpirySweeper::new(Arc::clone(store), cfg.history.max_age_days) {
+            let removed = sweeper.sweep().await;
+            info!(
+                "history retention: max_age_days={} (removed {removed} rows at startup)",
+                cfg.history.max_age_days
+            );
+            let _hourly = sweeper.spawn_hourly(); // detached; lives as long as the runtime
+        }
+    }
 
     // Stricter than history: an operator who enabled the log gets one or no server.
     let event_log = if cfg.event_log.enabled {

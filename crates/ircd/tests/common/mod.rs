@@ -29,6 +29,7 @@ pub fn base_cfg(hist: Option<std::path::PathBuf>) -> Config {
         max_per_channel: 100,
         max_total_rows: 0,
         auto_replay_on_join: 20,
+        max_age_days: 0,
     };
     c.limits = LimitsSection {
         max_clients: 64,
