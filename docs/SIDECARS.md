@@ -22,13 +22,13 @@ You do not have to install a sidecar to run the daemon. You do have to turn the 
 
 | Sidecar | Repository | What it adds |
 |---------|------------|--------------|
-| `ircd-history`, with the `ircd-chat` web client | [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org) (private) | DM history, threads, reactions, unread, Activity, search, files, edits, pins, saves, and a Slack-like browser client |
+| Toight: `toight-sidecar`, with the Toight web and Android clients | [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org) (private) | DM history, threads, reactions, unread, Activity, search, files, edits, pins, saves, and a Slack-like browser client |
 
 That is the only sidecar for this daemon today.
 
 ## Prepare the daemon for this sidecar
 
-On the `org-chat` branch, a config that can feed `ircd-history` and accept the web client looks like this. Replace paths, the certificate, the origin, and the account passwords.
+On the `org-chat` branch, a config that can feed `toight-sidecar` and accept the web client looks like this. Replace paths, the certificate, the origin, and the account passwords.
 
 ```toml
 [[listen]]
@@ -116,7 +116,7 @@ To revoke every outstanding ticket, write a new value to `session.key.nonce` (al
 
 ## Install the sidecar
 
-Clone [ircd-org](https://github.com/decisionsciencecorp/ircd-org) and follow that repository's guides:
+Clone Toight ([ircd-org](https://github.com/decisionsciencecorp/ircd-org)) and follow that repository's guides:
 
 1. [Requirements](https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/REQUIREMENTS.md) — what this daemon must already have
 2. [Install](https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/INSTALL.md) — monolith on one host, or web client on a separate host
@@ -126,7 +126,7 @@ On the sidecar side the short shape is:
 ```bash
 cd sidecar
 cargo build --release
-./target/release/ircd-history --config /etc/ircd-org/sidecar.toml
+./target/release/toight-sidecar --config /etc/toight/sidecar.toml
 ```
 
 The sidecar config names this daemon's event log and may point `accounts_file` at this daemon's config. It binds loopback and speaks plain HTTP. TLS in front of the sidecar is the operator's reverse proxy.
@@ -135,7 +135,7 @@ The sidecar config names this daemon's event log and may point `accounts_file` a
 
 The browser client is static files. It is not part of this daemon.
 
-- **Same host.** One public origin serves the pages and reaches the daemon and the sidecar, usually through the gateway that ships in `ircd-org`.
+- **Same host.** One public origin serves the pages and reaches the daemon and the sidecar, usually through the gateway that ships with Toight.
 - **Separate host.** Any HTTP server can serve the client files, including a multihost site. The page's `/config.json` names this daemon's `wss://` URL and the sidecar's `https://` URL. This daemon lists the page origin in `allowed_origins`. The sidecar sets `cors_origin` to that same origin.
 
 The daemon does not serve those pages. Installing a sidecar does not change IRC client behavior for people who never open the web client.
