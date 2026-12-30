@@ -10,6 +10,7 @@ pub mod fs_perms;
 pub mod history;
 pub mod lock_discipline;
 pub mod org;
+pub mod password;
 pub mod session;
 pub mod state;
 pub mod tls;

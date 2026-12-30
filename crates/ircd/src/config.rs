@@ -35,10 +35,22 @@ pub struct Config {
     pub org: OrgSection,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AccountSection {
     pub name: String,
+    /// Argon2id PHC string (`$argon2id$…`, from `ircd hash-password`) or a
+    /// legacy plaintext password. See [`crate::password`].
     pub password: String,
+}
+
+/// Redacts `password` (plaintext or hash) so it never reaches logs.
+impl std::fmt::Debug for AccountSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSection")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -443,6 +455,13 @@ impl Config {
         if self.security.max_handshake_inflight == 0 {
             bail!("security.max_handshake_inflight must be >= 1");
         }
+        for a in &self.accounts {
+            // Only values starting with `$argon2id$` are checked; the error
+            // names the account, never the value.
+            if let Err(e) = crate::password::validate_stored(&a.password) {
+                bail!("[[accounts]] {:?}: password hash is invalid: {e}", a.name);
+            }
+        }
         if self.org.enabled {
             self.validate_org_accounts()?;
             if self.org.session_secret_file.is_some() && self.org.session_key.is_none() {
@@ -760,6 +779,28 @@ session_secret_file = {secret:?}
         c.org.enabled = false;
         c.accounts = vec![account("has space")];
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn accounts_accept_hash_or_plaintext_and_reject_bad_hash() {
+        for org in [false, true] {
+            let mut c = Config::default();
+            c.org.enabled = org;
+            let mut hashed = account("alice");
+            hashed.password = crate::password::hash_for_tests("pw");
+            c.accounts = vec![hashed, account("bob")];
+            c.validate().unwrap();
+
+            let mut bad = account("carol");
+            bad.password = "$argon2id$FAKE-NOT-A-HASH".into();
+            c.accounts.push(bad);
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("carol") && err.contains("invalid"), "{err}");
+            assert!(!err.contains("FAKE-NOT-A-HASH"), "value not echoed: {err}");
+        }
+        let a = account("alice");
+        let dbg = format!("{a:?}");
+        assert!(dbg.contains("alice") && !dbg.contains("\"pw\""), "{dbg}");
     }
 
     #[test]

@@ -69,6 +69,10 @@ path = "./data/events.ndjson"
 # path = "./data/org.sqlite3"
 
 # Built-in SASL PLAIN accounts (lab plaintext — do not reuse on a public host).
+# For real accounts, store an Argon2id hash instead of plaintext:
+#   ircd hash-password            # reads the password from stdin, prints the hash
+#   password = "$argon2id$v=19$m=19456,t=2,p=1$EXAMPLESALT$EXAMPLEHASH"  # placeholder
+# Any value not starting with $argon2id$ is treated as legacy plaintext.
 [[accounts]]
 name = "alice"
 password = "alice-pass"

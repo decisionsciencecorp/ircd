@@ -34,6 +34,8 @@ serde_json.workspace = true
 libc.workspace = true
 # HMAC-SHA256 for org session tickets; already in the tree via rustls.
 ring = "0.17"
+# Argon2id PHC hashes for [[accounts]] passwords (src/password.rs).
+argon2 = "0.5"
 
 [dev-dependencies]
 tempfile = "3"

@@ -7,7 +7,7 @@ dsc-ircd will accept a public bind. The defaults will not survive one. This page
 Out of the box the server:
 
 - Listens on `127.0.0.1:6667` with no TLS
-- Compares `OPER` and SASL passwords as plaintext strings in the TOML file
+- Compares `OPER` passwords as plaintext strings in the TOML file, and SASL account passwords as plaintext unless the config stores Argon2id hashes
 - Allows SASL and `OPER` on plaintext if you configure them
 - Has no idle timeout
 - Allows 256 clients, 32 per IP, 30 lines per 10 seconds
@@ -42,7 +42,7 @@ Certificates must be real for any client that verifies. `ircd gen-cert` is a lab
 - Do not commit a filled-in `config.toml`. Commit `config.example.toml` only.
 - One O-line, stored in cleartext. Rotate it the way you rotate a host root password. There is no oper class and no hashed form in this version.
 
-Built-in `[[accounts]]` are the same shape: cleartext, static, no lockout. Prefer an empty list on a public host and put registration in Atheme or Anope beside the daemon.
+Built-in `[[accounts]]` are static, with no lockout. Store their passwords as Argon2id hashes from `ircd hash-password` ([configuration.md § Stored password forms](configuration.md#stored-password-forms)); plaintext values still work for existing configs. A hash is still a secret, so the `0600` rule applies. Prefer an empty list on a public host and put registration in Atheme or Anope beside the daemon.
 
 ## Network exposure
 

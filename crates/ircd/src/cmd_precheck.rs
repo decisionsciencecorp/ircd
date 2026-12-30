@@ -279,9 +279,11 @@ pub fn split_sasl_plain(decoded: &str) -> Option<(&str, &str, &str)> {
     Some((zid, cid, pass))
 }
 
-/// Account match for SASL PLAIN (authcid, password).
-pub fn sasl_plain_ok(authcid: &str, password: &str, name: &str, secret: &str) -> bool {
-    authcid == name && password == secret
+/// Account match for SASL PLAIN (authcid, password). `stored` is the
+/// `[[accounts]] password` value: an Argon2id PHC hash (`$argon2id$…`) or a
+/// legacy plaintext password ([`crate::password::verify_password`]).
+pub fn sasl_plain_ok(authcid: &str, password: &str, name: &str, stored: &str) -> bool {
+    authcid == name && crate::password::verify_password(stored, password)
 }
 
 /// Flood window: whether the next line would exceed the limit.
@@ -656,6 +658,12 @@ mod tests {
         assert!(split_sasl_plain("only-one").is_none());
         assert!(sasl_plain_ok("alice", "secret", "alice", "secret"));
         assert!(!sasl_plain_ok("alice", "nope", "alice", "secret"));
+        assert!(!sasl_plain_ok("bob", "secret", "alice", "secret"));
+        let h = crate::password::hash_for_tests("secret");
+        assert!(sasl_plain_ok("alice", "secret", "alice", &h));
+        assert!(!sasl_plain_ok("alice", "nope", "alice", &h));
+        assert!(!sasl_plain_ok("alice", &h, "alice", &h));
+        assert!(!sasl_plain_ok("bob", "secret", "alice", &h));
         assert!(flood_exceeded(11, 10));
         assert!(!flood_exceeded(10, 10));
         assert!(registration_timed_out(30, 30));

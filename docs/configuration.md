@@ -15,6 +15,7 @@ ircd [--config FILE]
      [--tls-cert FILE --tls-key FILE]
 
 ircd gen-cert [--out DIR] [--cn NAME]
+ircd hash-password < password-file
 ```
 
 | Flag | Effect |
@@ -26,6 +27,7 @@ ircd gen-cert [--out DIR] [--cn NAME]
 | `--wss-bind` | Add a TLS WebSocket listen. Uses the same cert and key flags. |
 | `--tls-cert` / `--tls-key` | PEM certificate and private key for every TLS listen added on the CLI. |
 | `gen-cert` | Write a self-signed lab cert. Default directory `./certs`, default CN `ircd.dsc.local`. |
+| `hash-password` | Read one password from standard input and print its Argon2id hash for `[[accounts]] password`. Takes no arguments. See [Stored password forms](#stored-password-forms). |
 
 If **any** listen flag is present, those flags become the entire `[[listen]]` list. The file's listen blocks are not merged in. Other sections (`[server]`, `[limits]`, accounts, and so on) still come from the file.
 
@@ -170,11 +172,43 @@ Built-in SASL PLAIN accounts. Repeat the block per account.
 | Key | Meaning |
 |-----|---------|
 | `name` | Account name. |
-| `password` | Plaintext password. |
+| `password` | An Argon2id hash from `ircd hash-password` (recommended), or a legacy plaintext password. |
 
 An empty list means SASL is not advertised. A non-empty list adds `sasl=PLAIN` to `CAP LS`.
 
-These accounts are a bootstrap. They are not NickServ. Passwords are not hashed. Do not reuse them on a public hostname. Production networks should run Atheme or Anope beside this daemon and treat this table as empty. See [OPS-HANDBOOK.md](OPS-HANDBOOK.md).
+### Stored password forms
+
+A `password` value that starts with `$argon2id$` is an Argon2id hash in PHC string format. SASL PLAIN signs in when the password the client sends verifies against it. The cost parameters are read from the string, so hashes made with different parameters can sit side by side.
+
+Any other value is a **legacy plaintext** password. It is compared with the client's password in constant time. Existing configs keep working unchanged, and plaintext and hashed accounts can be mixed in one file.
+
+To make a hash, give the password on standard input. It is never a command-line argument, so it stays out of shell history and the process list:
+
+```bash
+ircd hash-password                       # prompts twice, input hidden
+ircd hash-password < /path/to/pw-file    # or pipe it from a 0600 file
+```
+
+The command prints one line, the hash, and nothing else. A trailing newline in the input is not part of the password. Empty passwords and passwords containing a NUL byte are refused. New hashes use Argon2id v19 with the `argon2` crate defaults (19 MiB, 2 passes, 1 lane) and a random 16-byte salt. Paste the line into the config:
+
+```toml
+[[accounts]]
+name = "alice"
+# Placeholder shape only; not a real hash.
+password = "$argon2id$v=19$m=19456,t=2,p=1$EXAMPLESALT$EXAMPLEHASHEXAMPLEHASH"
+```
+
+A value that starts with `$argon2id$` but is not a complete, valid Argon2id PHC string makes the server **refuse to start**. The error names the account, not the value. Such a value is never treated as plaintext. Other PHC prefixes (`$argon2i$`, `$2b$`, …) are not recognized and are read as plaintext, as before.
+
+A wrong password is `904`, the same for both forms. Each Argon2 check runs off the network threads but still costs CPU and memory, so keep the flood limits in `[limits]` on.
+
+A hash is still a secret: anyone who reads it can try passwords offline. Keep the config `0600`.
+
+**Toight sidecar:** the sidecar reads the same `[[accounts]]` table (`accounts_file`) to sign browsers in. A sidecar build that understands `$argon2id$` values accepts the same hashes. An older sidecar still needs a legacy plaintext password for any account that signs in through Toight.
+
+### Scope
+
+These accounts are a bootstrap. They are not NickServ. There is no lockout, and changes need a restart. Do not reuse them on a public hostname. Production networks should run Atheme or Anope beside this daemon and treat this table as empty. See [OPS-HANDBOOK.md](OPS-HANDBOOK.md).
 
 ## `[limits]`
 

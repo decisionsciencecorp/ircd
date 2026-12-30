@@ -312,24 +312,17 @@ where
             }
             let authcid = String::from_utf8_lossy(parts[1]);
             let password = String::from_utf8_lossy(parts[2]);
-            let matched = accounts
-                .iter()
-                .find(|a| {
-                    a.name.eq_ignore_ascii_case(authcid.as_ref())
-                        && a.password == password.as_ref()
-                })
-                .or_else(|| {
-                    // Org mode with a loaded secret only (`None` otherwise).
-                    tickets.and_then(|key| {
-                        crate::org::ticket_login(
-                            key,
-                            accounts,
-                            &authcid,
-                            &password,
-                            crate::org::unix_now(),
-                        )
-                    })
-                });
+            // Ticket first (org mode with a loaded secret only; `None`
+            // otherwise), then the stored password: Argon2id hash or legacy
+            // plaintext (crate::password).
+            let matched = crate::password::sasl_plain_login(
+                accounts,
+                tickets,
+                &authcid,
+                &password,
+                crate::org::unix_now(),
+            )
+            .await;
             let Some(acc) = matched else {
                 writer
                     .write_all(
@@ -597,5 +590,92 @@ mod tests {
             line.clear();
         }
         assert!(body.contains("905"), "total too long: {body}");
+    }
+
+    /// One full `AUTHENTICATE PLAIN` exchange; returns (wire output, account).
+    async fn plain_login(
+        accounts: &[AccountSection],
+        tickets: Option<&crate::org::SessionKey>,
+        authcid: &str,
+        secret: &str,
+    ) -> (String, Option<String>) {
+        use base64::Engine;
+        let cfg = Arc::new(Config::default());
+        let shared = Arc::new(Mutex::new(Shared::new(cfg, None)));
+        let mut caps = HashSet::new();
+        caps.insert("sasl".into());
+        let mut state = SaslState::Idle;
+        let mut account = None;
+        let (c, mut w) = tokio::io::duplex(8192);
+        let payload = base64::engine::general_purpose::STANDARD
+            .encode(format!("\0{authcid}\0{secret}").as_bytes());
+        for line in ["AUTHENTICATE PLAIN".to_string(), format!("AUTHENTICATE {payload}")] {
+            let msg = RawLine::parse(&line).unwrap();
+            handle_authenticate(
+                &mut w,
+                "t",
+                &msg,
+                Some("n"),
+                Some("u"),
+                accounts,
+                tickets,
+                &caps,
+                &mut state,
+                &mut account,
+                &shared,
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        drop(w);
+        let mut body = String::new();
+        let mut r = BufReader::new(c);
+        let mut line = String::new();
+        while r.read_line(&mut line).await.unwrap() > 0 {
+            body.push_str(&line);
+            line.clear();
+        }
+        (body, account)
+    }
+
+    #[tokio::test]
+    async fn authenticate_hashed_legacy_and_ticket() {
+        let accounts = [
+            AccountSection {
+                name: "alice".into(),
+                password: crate::password::hash_for_tests("alice-pass"),
+            },
+            AccountSection {
+                name: "bob".into(),
+                password: "bob-pass".into(),
+            },
+        ];
+
+        let (body, acc) = plain_login(&accounts, None, "alice", "alice-pass").await;
+        assert!(body.contains(" 903 "), "hashed password: {body}");
+        assert_eq!(acc.as_deref(), Some("alice"));
+
+        let (body, acc) = plain_login(&accounts, None, "alice", "wrong").await;
+        assert!(body.contains(" 904 "), "wrong password: {body}");
+        assert!(!body.contains(" 903 "));
+        assert!(acc.is_none());
+
+        let (body, acc) = plain_login(&accounts, None, "bob", "bob-pass").await;
+        assert!(body.contains(" 903 "), "legacy plaintext: {body}");
+        assert_eq!(acc.as_deref(), Some("bob"));
+
+        let (body, acc) = plain_login(&accounts, None, "bob", "nope").await;
+        assert!(body.contains(" 904 "), "{body}");
+        assert!(acc.is_none());
+
+        let key = crate::org::SessionKey::new(&[9u8; 32], None).unwrap();
+        let ticket = key.sign("alice", crate::org::unix_now() + 300);
+        let (body, acc) = plain_login(&accounts, Some(&key), "alice", &ticket).await;
+        assert!(body.contains(" 903 "), "ticket: {body}");
+        assert_eq!(acc.as_deref(), Some("alice"));
+        let (body, acc) = plain_login(&accounts, None, "alice", &ticket).await;
+        assert!(body.contains(" 904 "), "ticket without secret: {body}");
+        assert!(acc.is_none());
     }
 }

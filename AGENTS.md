@@ -51,7 +51,7 @@ Ask in one or two short rounds. Offer the default each time, and skip questions 
 
 If the user asks for any of these, say it is unavailable and ask whether to continue:
 
-- Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file with unhashed passwords, and changes need a restart.
+- Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file. Store each password as an Argon2id hash from `ircd hash-password`; a legacy plaintext password still signs in. Changes need a restart.
 - One account connected on two devices at once. The newer connection replaces the older one.
 - Voice, video, screen sharing, or end-to-end encryption. The server operator can read messages.
 - Retention policies or automatic deletion. Deleted messages remain in the event log and dsc-ircd's history.
@@ -180,7 +180,7 @@ password = "GENERATED"
 - Keep `allow_missing_origin` at its default `true` when scheduled send is on.
 - Give data files their own directory. dsc-ircd sets that directory to `0700`.
 
-Generate the account blocks with a script so passwords never reach the terminal, for example with Python 3:
+Generate the account blocks with a script so passwords never reach the terminal, for example with Python 3. Prefer hashing each password with `ircd hash-password` before it is written; the example below still writes a generated plaintext password, which the daemon accepts as a legacy value:
 
 ```bash
 python3 - /etc/dsc-ircd/config.toml alice bob <<'PY'

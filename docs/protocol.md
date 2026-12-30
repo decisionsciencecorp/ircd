@@ -178,6 +178,8 @@ The client must `CAP REQ sasl` before `AUTHENTICATE`. Without the cap, the serve
 
 `AUTHENTICATE PLAIN` starts the exchange. The payload is standard SASL PLAIN (`authorization NUL authentication NUL password`), base64-encoded. The server accepts IRCv3 chunking at 400 octets per line and rejects a total above 1024. Success is `903`. Failure is `904`. Abort is `906`. A second authentication after success is `907`. An offered mechanism other than `PLAIN` is `905`.
 
+The password is checked against the account's stored `password`: an Argon2id PHC hash (`$argon2id$…`) is verified with Argon2id, and any other stored value is a legacy plaintext password compared in constant time ([configuration.md § Stored password forms](configuration.md#stored-password-forms)). Either way, a wrong password is `904`.
+
 When `require_tls_for_auth` or `production` is set, `AUTHENTICATE` on a plaintext (or non-WSS) connection is refused.
 
 In [org mode](#org-mode) with `session_secret_file` set, the password may also be a [session ticket](#session-tickets).
@@ -261,9 +263,9 @@ dsc-t1.<account>.<exp_unix>.<sig>
 
 The payload is ordinary PLAIN, for example `\0alice\0dsc-t1.alice.<exp_unix>.<sig>`, base64-encoded. The server:
 
-1. tries the account password first, exactly as without tickets;
-2. otherwise, if the password starts with `dsc-t1`, checks the signature with a constant-time compare, then the expiry;
-3. requires the ticket's account to equal the authentication identity (ASCII case-insensitive) and to be a configured `[[accounts]]` name.
+1. if the password starts with `dsc-t1`, checks the signature with a constant-time compare, then the expiry;
+2. requires the ticket's account to equal the authentication identity (ASCII case-insensitive) and to be a configured `[[accounts]]` name;
+3. if that fails, or the password is not ticket-shaped, checks it as the account password (hashed or plaintext), exactly as without tickets. A ticket is never compared with an Argon2 hash.
 
 Every failure (malformed, bad signature, expired, another account) is the same `904`. The nick rules above still apply: after a ticket login the nick must be the account name.
 

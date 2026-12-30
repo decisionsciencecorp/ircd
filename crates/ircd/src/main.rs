@@ -38,6 +38,10 @@ Usage:
        [--ws-bind HOST:PORT] [--wss-bind HOST:PORT]
        [--tls-cert FILE --tls-key FILE]
   ircd gen-cert [--out DIR] [--cn NAME]
+  ircd hash-password < password-file
+
+hash-password reads one password from stdin (prompting with echo off on a
+terminal) and prints only its Argon2id PHC hash, for [[accounts]] password.
 
 CLI listen flags override config file listens when present.
 See config.example.toml and docs/."
@@ -70,6 +74,111 @@ fn run_gen_cert(argv: &[String]) -> Result<()> {
     println!("wrote {}", cert.display());
     println!("wrote {}", key.display());
     Ok(())
+}
+
+/// `ircd hash-password`: password from stdin only (never argv), PHC string to
+/// stdout, nothing else on stdout.
+fn run_hash_password(argv: &[String]) -> Result<()> {
+    use std::io::IsTerminal;
+    match argv.first().map(String::as_str) {
+        None => {}
+        Some("-h" | "--help") => {
+            print_help();
+            return Ok(());
+        }
+        Some(_) => bail!(
+            "hash-password takes no arguments; give the password on stdin, \
+             never on the command line"
+        ),
+    }
+    let password = if std::io::stdin().is_terminal() {
+        let first = prompt_hidden("Password: ")?;
+        let again = prompt_hidden("Again: ")?;
+        if first != again {
+            bail!("passwords did not match");
+        }
+        first
+    } else {
+        read_stdin_line()?
+    };
+    if password.is_empty() {
+        bail!("empty password");
+    }
+    if password.contains('\0') {
+        bail!("password contains a NUL byte, which SASL PLAIN cannot carry");
+    }
+    let hash = ircd::password::hash_password(password.as_bytes())?;
+    println!("{hash}");
+    Ok(())
+}
+
+/// One line from stdin without its trailing `\n` / `\r\n`.
+fn read_stdin_line() -> Result<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("read password from stdin")?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+/// Prompt on stderr and read a line from the terminal with echo off.
+fn prompt_hidden(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok();
+    let line = {
+        let _guard = EchoOff::new(libc::STDIN_FILENO);
+        read_stdin_line()
+    };
+    eprintln!();
+    line
+}
+
+/// Turns terminal echo off for `fd` until dropped (no-op if not a terminal).
+struct EchoOff {
+    fd: libc::c_int,
+    saved: Option<libc::termios>,
+}
+
+impl EchoOff {
+    fn new(fd: libc::c_int) -> Self {
+        // SAFETY: termios is plain data; tcgetattr/tcsetattr only read or
+        // write the struct we pass, and failures are checked.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut t) != 0 {
+                return Self { fd, saved: None };
+            }
+            let saved = t;
+            t.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
+                return Self { fd, saved: None };
+            }
+            Self {
+                fd,
+                saved: Some(saved),
+            }
+        }
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some(saved) = &self.saved {
+            // SAFETY: restores the attributes read in `new`.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, saved);
+            }
+        }
+    }
 }
 
 fn parse_cli(argv: &[String]) -> Result<CliOverlay> {
@@ -175,6 +284,14 @@ fn merge_config(mut cfg: Config, cli: &CliOverlay) -> Result<Config> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Before logging is set up: stdout must carry only the hash.
+    {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        if argv.first().map(String::as_str) == Some("hash-password") {
+            return run_hash_password(&argv[1..]);
+        }
+    }
+
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     tracing_subscriber::fmt()
