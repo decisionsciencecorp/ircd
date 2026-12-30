@@ -4,7 +4,7 @@ dsc-ircd stays an IRC server. Extra org-chat features run beside it as separate 
 
 The contract is a local file. When `[event_log] enabled = true`, the daemon appends one NDJSON line per accepted message and membership change. A sidecar tails that file. The format, permissions, and reader rules are in [EVENT-LOG.md](EVENT-LOG.md).
 
-This guide is for the `org-chat` branch. The public `main` branch of this repository does not yet include the event log.
+This guide is for the `org-chat` branch. The `main` branch of this repository does not yet include the event log.
 
 ## What you can run
 
@@ -22,7 +22,7 @@ You do not have to install a sidecar to run the daemon. You do have to turn the 
 
 | Sidecar | Repository | What it adds |
 |---------|------------|--------------|
-| Toight: `toight-sidecar`, with the Toight web and Android clients | [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org) (private) | DM history, threads, reactions, unread, Activity, search, files, edits, pins, saves, and a Slack-like browser client |
+| Toight: `toight-sidecar`, with the Toight web and Android clients | [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org) | DM history, threads, reactions, unread, Activity, search, files, edits, pins, saves, and a Slack-like browser client |
 
 That is the only sidecar for this daemon today.
 
@@ -116,7 +116,7 @@ To revoke every outstanding ticket, write a new value to `session.key.nonce` (al
 
 ## Install the sidecar
 
-Clone Toight ([ircd-org](https://github.com/decisionsciencecorp/ircd-org)) and follow that repository's guides:
+Clone Toight ([ircd-org](https://github.com/decisionsciencecorp/ircd-org)) and follow that repository's guides, or hand [AGENTS.md](../AGENTS.md) to an AI agent:
 
 1. [Requirements](https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/REQUIREMENTS.md) — what this daemon must already have
 2. [Install](https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/INSTALL.md) — monolith on one host, or web client on a separate host
