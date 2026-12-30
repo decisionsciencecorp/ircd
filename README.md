@@ -4,6 +4,8 @@ Single-node IRC daemon written in Rust by Decision Science Corp.
 
 It speaks modern client-to-server IRC and the IRCv3 capabilities it advertises: capability negotiation, message tags, server time, account tags, batch, away-notify, SASL PLAIN, and draft CHATHISTORY. Listeners are plaintext TCP, TLS, WebSocket, and WebSocket-over-TLS.
 
+**Let an AI agent set it up:** give [AGENTS.md](AGENTS.md) to your coding agent. It asks what you need, then installs, configures, and checks the result.
+
 The feature model is [UnrealIRCd](https://www.unrealircd.org/). The IRCv3 shape follows notes from [Ergo](https://github.com/ergochat/ergo). This tree is a clean-room Rust program. It does not contain Unreal or Ergo source. See [docs/REFERENCE.md](docs/REFERENCE.md).
 
 Version **0.1.0**. One process, one machine, no server-to-server linking. NickServ and ChanServ are not inside this binary. Put Atheme or Anope beside it when a network needs services.
@@ -12,6 +14,7 @@ Version **0.1.0**. One process, one machine, no server-to-server linking. NickSe
 
 | Guide | Read it for |
 |-------|-------------|
+| [Agent setup guide](AGENTS.md) | Have an AI agent do the full setup |
 | [Getting started](docs/getting-started.md) | Build, run, connect |
 | [Configuration](docs/configuration.md) | Every TOML key and the CLI |
 | [Protocol](docs/protocol.md) | Commands, modes, numerics, capabilities |
