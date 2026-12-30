@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::cmd_precheck;
-use crate::state::Shared;
+use crate::state::{ClientId, Shared};
 use crate::VERSION;
 
 mod cap;
@@ -27,12 +27,13 @@ mod message;
 mod multiline;
 mod register;
 mod rename;
+mod siblings;
 
 use cap::{advertised_caps, handle_authenticate, handle_cap, has_cap, SaslState};
 use io::{read_line_outcome, session_deadline_at, sleep_until_deadline, IoEvent, LineOutcome};
 use message::{
-    channel_echo_ids, dm_recipient_ids, log_accepted, log_archive, log_joins_on_auth,
-    log_join, log_membership, log_op, log_rename, relay_client_tags, Accepted,
+    channel_echo_ids, dm_fanout_ids, log_accepted, log_archive, log_join, log_joins_on_auth,
+    log_membership, log_op, log_rename, relay_client_tags, Accepted,
 };
 use multiline::{Batches, Step};
 use register::{register_step, RegInput, RegStep};
@@ -206,6 +207,19 @@ where
                         break 'session;
                     }
                     if let Some(n) = nick.as_deref() {
+                        // Org mode: another connection of this account joined
+                        // or parted; this one followed (session/siblings.rs).
+                        if org_on {
+                            match siblings::own_membership_change(&line, n) {
+                                Some((chan, true)) => {
+                                    channels.insert(chan);
+                                }
+                                Some((chan, false)) => {
+                                    channels.remove(&chan);
+                                }
+                                None => {}
+                            }
+                        }
                         if let Some(raw) =
                             ircd_core::RawLine::parse(line.trim_end_matches(['\r', '\n']))
                         {
@@ -215,7 +229,7 @@ where
                                 break 'session;
                             }
                             if raw.command_eq("KICK")
-                                && raw.params.get(1).map(|t| t.as_str()) == Some(n)
+                                && raw.params.get(1).is_some_and(|t| t.eq_ignore_ascii_case(n))
                             {
                                 if let Some(chan) = raw.params.first() {
                                     channels.remove(chan);
@@ -373,8 +387,14 @@ where
                         account: account.as_deref(),
                         has_history,
                     };
-                    let step =
-                        register_step(&mut writer, &input, &mut registered, &mut nick).await?;
+                    let step = register_step(
+                        &mut writer,
+                        &input,
+                        &mut registered,
+                        &mut nick,
+                        &mut channels,
+                    )
+                    .await?;
                     if step == RegStep::Close {
                         break 'session;
                     }
@@ -538,9 +558,14 @@ where
                                 account: account.as_deref(),
                                 has_history,
                             };
-                            let step =
-                                register_step(&mut writer, &input, &mut registered, &mut nick)
-                                    .await?;
+                            let step = register_step(
+                                &mut writer,
+                                &input,
+                                &mut registered,
+                                &mut nick,
+                                &mut channels,
+                            )
+                            .await?;
                             if step == RegStep::Close {
                                 break 'session;
                             }
@@ -551,17 +576,14 @@ where
                 let old_nick = nick.clone();
                 let nick_taken = {
                     let mut g = shared.lock().await;
-                    if let Some(other) = g.nick_id(&desired_key) {
-                        if other != conn_id {
-                            true
-                        } else {
-                            g.replace_nick(conn_id, old_nick.as_deref(), desired.clone());
-                            false
-                        }
-                    } else {
+                    // Org mode: the account's other connections share the nick.
+                    let taken = g.nick_ids(&desired_key).into_iter().any(|other| {
+                        other != conn_id && !(org_on && g.same_account(other, conn_id))
+                    });
+                    if !taken {
                         g.replace_nick(conn_id, old_nick.as_deref(), desired.clone());
-                        false
                     }
+                    taken
                 };
                 if nick_taken {
                     writer
@@ -605,8 +627,14 @@ where
                         account: account.as_deref(),
                         has_history,
                     };
-                    let step =
-                        register_step(&mut writer, &input, &mut registered, &mut nick).await?;
+                    let step = register_step(
+                        &mut writer,
+                        &input,
+                        &mut registered,
+                        &mut nick,
+                        &mut channels,
+                    )
+                    .await?;
                     if step == RegStep::Close {
                         break 'session;
                     }
@@ -683,7 +711,14 @@ where
                     account: account.as_deref(),
                     has_history,
                 };
-                let step = register_step(&mut writer, &input, &mut registered, &mut nick).await?;
+                let step = register_step(
+                    &mut writer,
+                    &input,
+                    &mut registered,
+                    &mut nick,
+                    &mut channels,
+                )
+                .await?;
                 if step == RegStep::Close {
                     break 'session;
                 }
@@ -721,23 +756,11 @@ where
                 quit_reason = reason.clone().filter(|r| !r.is_empty());
                 // Announce to channels + ERROR before close so irctest can sync-PING.
                 if let Some(n) = nick.as_deref() {
-                    let mut g = shared.lock().await;
                     let user_s = user.as_deref().unwrap_or("user");
                     let why = quit_reason.as_deref().unwrap_or("Client Quit");
-                    let line = format!(":{n}!{user_s}@dsc.local QUIT :{why}\r\n");
-                    let payload: std::sync::Arc<str> = std::sync::Arc::from(line.as_str());
-                    for chan in &channels {
-                        let ids = g.channel_member_ids(chan, conn_id);
-                        let senders = g.clone_outboxes_for(&ids);
-                        for tx in senders {
-                            let _ = tx.try_send(std::sync::Arc::clone(&payload));
-                        }
-                        if let Some(ch) = g.channel_mut(chan) {
-                            ch.remove_member(conn_id);
-                        }
-                        g.remove_channel_if_empty(chan);
-                    }
-                    let _ = g.clear_nick(conn_id);
+                    let quitter = format!("{n}!{user_s}@dsc.local");
+                    let mut g = shared.lock().await;
+                    announce_departure(&mut g, conn_id, &channels, &quitter, why, org_on);
                 }
                 channels.clear();
                 let why = quit_reason.as_deref().unwrap_or("Client Quit");
@@ -984,6 +1007,13 @@ where
                             }
                             let org_acct = crate::org::org_account(org_on, account.as_deref());
                             let mut joined_as_op = false;
+                            // Org mode: the account was already in the channel on
+                            // another connection; its other connections that
+                            // followed this JOIN, and what they are sent.
+                            let mut account_present = false;
+                            let mut rejoin = false;
+                            let mut new_siblings: Vec<ClientId> = Vec::new();
+                            let mut sibling_burst: Vec<String> = Vec::new();
                             let join_result = {
                                 let mut g = shared.lock().await;
                                 // Ensure display nick is indexed before NAMES (first NICK may race).
@@ -998,7 +1028,20 @@ where
                                     .map(|c| c.members.contains(&conn_id))
                                     .unwrap_or(false)
                                 {
-                                    Ok(None)
+                                    // Already a member. Copy the thin NAMES
+                                    // rows under this lock and format them
+                                    // after it drops (C10). The reply itself
+                                    // is below: org-mode registration may
+                                    // already have put this connection in the
+                                    // account's channels, and the web client
+                                    // and scheduled send JOIN after sign-in.
+                                    account_present = true;
+                                    rejoin = true;
+                                    let topic = g.channel(chan).and_then(|c| c.topic.clone());
+                                    match g.names_thin(chan) {
+                                        Some(thin) => Ok(Some((thin, topic, None))),
+                                        None => Ok(None),
+                                    }
                                 } else {
                                     let nick_chk = nick.as_deref().unwrap_or("*");
                                     let user_chk = user.as_deref().unwrap_or("user");
@@ -1020,6 +1063,11 @@ where
                                     if let Some(code) = blocked {
                                         Err(code)
                                     } else {
+                                        let account_conns = if org_acct.is_some() {
+                                            g.nick_siblings(conn_id)
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let (topic, over) = {
                                             let lim = g.config().limits.max_members_per_channel;
                                             let ch = g.channel_or_default(chan.to_string());
@@ -1036,6 +1084,13 @@ where
                                                     joined_as_op = true;
                                                     ch.ops.insert(conn_id);
                                                 }
+                                                (account_present, new_siblings) =
+                                                    crate::org::join_siblings(
+                                                        ch,
+                                                        &account_conns,
+                                                        joined_as_op,
+                                                        lim,
+                                                    );
                                                 (ch.topic.clone(), false)
                                             }
                                         };
@@ -1046,6 +1101,19 @@ where
                                             // Thin copy only — sort/@ format after lock drop (C10).
                                             let thin =
                                                 g.names_thin(chan).expect("channel just joined");
+                                            // Rare (org, account on several
+                                            // connections): format for them here.
+                                            if !new_siblings.is_empty() {
+                                                sibling_burst = siblings::join_burst(
+                                                    server_name,
+                                                    nick_s,
+                                                    &prefix,
+                                                    chan,
+                                                    topic.as_deref(),
+                                                    thin.clone(),
+                                                    cfg.limits.max_line_bytes,
+                                                );
+                                            }
                                             // Snapshot away-notify recipients under the same lock.
                                             let away_join = g.away_message(conn_id).map(|m| {
                                                 let peers = g.away_notify_in_channel(chan, conn_id);
@@ -1058,7 +1126,7 @@ where
                                 }
                             };
                             let (names_thin, topic, away_join) = match join_result {
-                                Ok(None) => continue, // already a member
+                                Ok(None) => continue,
                                 Ok(Some(triple)) => triple,
                                 Err(405) => {
                                     writer
@@ -1118,20 +1186,29 @@ where
                                 }
                                 Err(_) => continue,
                             };
+                            // Sort/@ format happens here — JOIN lock already dropped (C10).
+                            // Format before any later shared.lock, including fanout.
+                            let names_snap = names_thin.into_names_snapshot();
                             channels.insert(chan.to_string());
-                            log_join(
-                                event_log.as_deref(),
-                                &prefix,
-                                account.as_deref(),
-                                chan,
-                                org_acct.map(|_| joined_as_op),
-                            );
+                            if !account_present {
+                                log_join(
+                                    event_log.as_deref(),
+                                    &prefix,
+                                    account.as_deref(),
+                                    chan,
+                                    org_acct.map(|_| joined_as_op),
+                                );
+                            }
                             let join_line = format!(":{prefix} JOIN :{chan}\r\n");
                             writer.write_all(join_line.as_bytes()).await?;
-                            let _ = shared
-                                .lock()
-                                .await
-                                .fanout_channel(chan, &join_line, conn_id);
+                            shared.lock().await.fanout_join(
+                                chan,
+                                &join_line,
+                                conn_id,
+                                account_present,
+                                &new_siblings,
+                                &sibling_burst,
+                            );
                             // Off-lock away-notify (C10: no contiguous shared.lock before NAMES format).
                             if let Some((senders, away_msg)) = away_join {
                                 let payload: std::sync::Arc<str> =
@@ -1164,8 +1241,6 @@ where
                                 }
                             }
                             // Split 353 payloads to wire size (ties C2 / max_line_bytes).
-                            // Sort/@ format happens here — Shared lock already dropped (C10).
-                            let names_snap = names_thin.into_names_snapshot();
                             let overhead = server_name.len() + nick_s.len() + chan.len() + 24; // " 353  =  :\r\n" plus margins
                             let max_payload =
                                 cfg.limits.max_line_bytes.saturating_sub(overhead).max(16);
@@ -1194,7 +1269,11 @@ where
                                 )
                                 .await?;
                             // Auto-replay when draft/chathistory is NOT negotiated (F3).
-                            let (hist, limit) = {
+                            // A JOIN of a channel this connection is already in
+                            // answers JOIN/NAMES only; history is not replayed again.
+                            let (hist, limit) = if rejoin {
+                                (None, 0)
+                            } else {
                                 let g = shared.lock().await;
                                 (g.history_store(), g.config().history.auto_replay_on_join)
                             };
@@ -1206,12 +1285,8 @@ where
                                         store.latest_async(chan.to_string(), lim).await
                                     {
                                         for h in rows {
-                                            let line = multiline::replay(
-                                                &h,
-                                                &enabled_caps,
-                                                None,
-                                                org_on,
-                                            );
+                                            let line =
+                                                multiline::replay(&h, &enabled_caps, None, org_on);
                                             writer.write_all(line.as_bytes()).await?;
                                         }
                                     }
@@ -1453,10 +1528,11 @@ where
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
                             line = multiline::close(ml, line, &prefix);
-                            let ids = dm_recipient_ids(tid, conn_id, echo_on);
                             let away_reply = {
                                 let g = shared.lock().await;
                                 let away = tid.and_then(|t| g.away_message(t)).map(str::to_string);
+                                let ids =
+                                    dm_fanout_ids(&g, target, tid.is_some(), conn_id, echo_on);
                                 let _ = g.fanout_ids(&ids, &line);
                                 away
                             };
@@ -1591,8 +1667,12 @@ where
                                 line = prepend_tag(&line, "account", acc);
                             }
                             line = relay_client_tags(line, &msg, &enabled_caps);
-                            let ids = dm_recipient_ids(tid, conn_id, echo_on);
-                            let _ = shared.lock().await.fanout_ids(&ids, &line);
+                            {
+                                let g = shared.lock().await;
+                                let ids =
+                                    dm_fanout_ids(&g, target, tid.is_some(), conn_id, echo_on);
+                                let _ = g.fanout_ids(&ids, &line);
+                            }
                         }
                         continue;
                     }
@@ -1646,9 +1726,17 @@ where
                         writer.write_all(line.as_bytes()).await?;
                         {
                             let mut g = shared.lock().await;
+                            // Org mode: the account's other connections in the
+                            // channel get this PART too and leave with it.
+                            let account_conns = g.nick_member_ids(&ascii_casefold(nick_s), chan);
                             let _ = g.fanout_channel(chan.as_str(), &line, conn_id);
                             if let Some(ch) = g.channel_mut(chan) {
                                 ch.remove_member(conn_id);
+                                if org_on {
+                                    for id in &account_conns {
+                                        ch.remove_member(*id);
+                                    }
+                                }
                                 crate::org::on_leave(
                                     ch,
                                     crate::org::org_account(org_on, account.as_deref()),
@@ -1801,12 +1889,16 @@ where
                         let reason = msg.params.get(2).map(String::as_str).unwrap_or(nick_s);
                         // Org mode: no live nick, but a member account of the
                         // channel → offline kick of that account (`offline`).
-                        let (allowed, target_id, offline) = {
+                        // Org mode: every connection of the target account in
+                        // the channel is kicked (`target_ids`).
+                        let (allowed, target_ids, offline) = {
                             let g = shared.lock().await;
-                            let target_id = g.nick_id(&ascii_casefold(target_nick.as_str()));
+                            let key = ascii_casefold(target_nick.as_str());
+                            let target_id = g.nick_id(&key);
+                            let in_chan = g.nick_member_ids(&key, chan.as_str());
                             match (g.channel(chan.as_str()), target_id) {
-                                (Some(ch), Some(tid)) if ch.members.contains(&tid) => {
-                                    (is_oper || ch.is_op(conn_id), Some(tid), None)
+                                (Some(ch), Some(_)) if !in_chan.is_empty() => {
+                                    (is_oper || ch.is_op(conn_id), in_chan, None)
                                 }
                                 (Some(ch), None) => {
                                     let offline = crate::org::offline_kick_account(
@@ -1816,20 +1908,13 @@ where
                                         target_nick,
                                     );
                                     let op = offline.is_some() && (is_oper || ch.is_op(conn_id));
-                                    (op, None, offline)
+                                    (op, Vec::new(), offline)
                                 }
-                                _ => (false, target_id, None),
+                                _ => (false, Vec::new(), None),
                             }
                         };
                         if !allowed {
-                            let on_chan = offline.is_some() || {
-                                let g = shared.lock().await;
-                                target_id
-                                    .and_then(|tid| {
-                                        g.channel(chan.as_str()).map(|c| c.members.contains(&tid))
-                                    })
-                                    .unwrap_or(false)
-                            };
+                            let on_chan = offline.is_some() || !target_ids.is_empty();
                             if !on_chan {
                                 writer
                                     .write_all(
@@ -1899,25 +1984,21 @@ where
                                     .await?;
                                 continue;
                             }
-                            log_membership(
-                                event_log.as_deref(),
-                                "KICK",
-                                &prefix,
-                                Some(acct),
-                                chan,
-                            );
+                            log_membership(event_log.as_deref(), "KICK", &prefix, Some(acct), chan);
                             writer.write_all(line.as_bytes()).await?;
                             continue;
                         }
                         let line = format!(":{prefix} KICK {chan} {target_nick} :{reason}\r\n");
                         // C10: snapshot member ids under lock, fanout via cloned senders off lock,
                         // then mutate membership — authz already decided above.
-                        if let Some(tid) = target_id {
+                        if let Some(&tid) = target_ids.first() {
                             let ids = {
                                 let g = shared.lock().await;
                                 let mut ids = g.channel_member_ids(chan.as_str(), conn_id);
-                                if !ids.contains(&tid) {
-                                    ids.push(tid);
+                                for t in &target_ids {
+                                    if !ids.contains(t) {
+                                        ids.push(*t);
+                                    }
                                 }
                                 ids
                             };
@@ -1933,7 +2014,9 @@ where
                                 let mut g = shared.lock().await;
                                 let kicked = g.account_name(tid).map(str::to_string);
                                 if let Some(ch) = g.channel_mut(chan.as_str()) {
-                                    ch.remove_member(tid);
+                                    for t in &target_ids {
+                                        ch.remove_member(*t);
+                                    }
                                     crate::org::on_leave(
                                         ch,
                                         crate::org::org_account(org_on, kicked.as_deref()),
@@ -2037,6 +2120,9 @@ where
                                     };
                                     mode_argi += 1;
                                     let mut g = shared.lock().await;
+                                    // Org mode: every connection of the account
+                                    // in the channel (`tids`) changes together.
+                                    let tids = g.nick_member_ids(&ascii_casefold(&who), target);
                                     let Some(tid) = g.nick_id(&ascii_casefold(&who)) else {
                                         drop(g);
                                         writer
@@ -2062,7 +2148,7 @@ where
                                     let Some(chan) = g.channel_mut(target.as_str()) else {
                                         continue;
                                     };
-                                    if !chan.members.contains(&tid) {
+                                    if tids.is_empty() {
                                         drop(g);
                                         writer
                                             .write_all(
@@ -2081,10 +2167,12 @@ where
                                             .await?;
                                         continue;
                                     }
-                                    if adding {
-                                        chan.ops.insert(tid);
-                                    } else {
-                                        chan.ops.remove(&tid);
+                                    for t in &tids {
+                                        if adding {
+                                            chan.ops.insert(*t);
+                                        } else {
+                                            chan.ops.remove(t);
+                                        }
                                     }
                                     if let Some(a) = tid_account.as_deref() {
                                         if chan.accounts.ops.contains(a) != adding {
@@ -2246,18 +2334,29 @@ where
                                 Some(ch) if !(is_oper || ch.is_op(conn_id) || !ch.mode_i) => {
                                     Err(482)
                                 }
-                                Some(ch) => match g.nick_id_with_account(&ascii_casefold(who)) {
-                                    Some((tid, _)) if ch.members.contains(&tid) => Err(443),
-                                    Some((tid, acct)) => Ok((Some(tid), acct)),
-                                    None if org_on => {
-                                        match crate::org::configured_account(&cfg.accounts, who) {
-                                            None => Err(401),
-                                            Some(a) if ch.accounts.members.contains(a) => Err(443),
-                                            Some(a) => Ok((None, Some(a.to_string()))),
+                                // Org mode: every live connection of the
+                                // invited account (`tids`) is invited.
+                                Some(ch) => {
+                                    let key = ascii_casefold(who);
+                                    let tids = g.nick_ids(&key);
+                                    match g.nick_id_with_account(&key) {
+                                        Some(_) if tids.iter().any(|t| ch.members.contains(t)) => {
+                                            Err(443)
                                         }
+                                        Some((_, acct)) => Ok((tids, acct)),
+                                        None if org_on => {
+                                            match crate::org::configured_account(&cfg.accounts, who)
+                                            {
+                                                None => Err(401),
+                                                Some(a) if ch.accounts.members.contains(a) => {
+                                                    Err(443)
+                                                }
+                                                Some(a) => Ok((Vec::new(), Some(a.to_string()))),
+                                            }
+                                        }
+                                        None => Err(401),
                                     }
-                                    None => Err(401),
-                                },
+                                }
                             }
                         };
                         match decision {
@@ -2327,13 +2426,11 @@ where
                                     .await?;
                             }
                             Err(_) => {}
-                            Ok((tid, invited_account)) => {
+                            Ok((tids, invited_account)) => {
                                 {
                                     let mut g = shared.lock().await;
                                     if let Some(ch) = g.channel_mut(chan.as_str()) {
-                                        if let Some(t) = tid {
-                                            ch.invites.insert(t);
-                                        }
+                                        ch.invites.extend(tids.iter().copied());
                                         crate::org::on_invite(
                                             ch,
                                             crate::org::org_account(
@@ -2356,8 +2453,7 @@ where
                                     )
                                     .await?;
                                 let line = format!(":{prefix} INVITE {who} :{chan}\r\n");
-                                let ids: Vec<_> = tid.into_iter().collect();
-                                let _ = shared.lock().await.fanout_ids(&ids, &line);
+                                let _ = shared.lock().await.fanout_ids(&tids, &line);
                             }
                         }
                         continue;
@@ -2425,7 +2521,7 @@ where
                                 let g = shared.lock().await;
                                 g.nick_id_with_account(&ascii_casefold(target))
                             };
-                            if let Some((tid, target_account)) = resolved {
+                            if let Some((_, target_account)) = resolved {
                                 let mut line =
                                     multiline::opening(ml, &prefix, "NOTICE", target, text);
                                 let ev = Accepted {
@@ -2440,8 +2536,9 @@ where
                                 line = log_accepted(event_log.as_deref(), line, None, &ev);
                                 line = relay_client_tags(line, &msg, &enabled_caps);
                                 line = multiline::close(ml, line, &prefix);
-                                let ids = dm_recipient_ids(Some(tid), conn_id, echo_on);
-                                let _ = shared.lock().await.fanout_ids(&ids, &line);
+                                let g = shared.lock().await;
+                                let ids = dm_fanout_ids(&g, target, true, conn_id, echo_on);
+                                let _ = g.fanout_ids(&ids, &line);
                             }
                         }
                         continue;
@@ -2544,10 +2641,22 @@ where
                             let mut out = Vec::new();
                             if mask.starts_with('#') {
                                 if let Some(ch) = g.channel(mask) {
+                                    // Org mode: an account on several connections
+                                    // is listed once.
+                                    let mut listed = HashSet::new();
                                     for id in ch.members.clone() {
                                         if let Some(n) = g.display_nick(id) {
+                                            if !listed.insert(ascii_casefold(n)) {
+                                                continue;
+                                            }
                                             let away = g.away_message(id).is_some();
-                                            let flags = match (away, ch.ops.contains(&id)) {
+                                            // Org mode: `@` if any connection of
+                                            // the nick is an operator.
+                                            let is_op = g
+                                                .nick_member_ids(&ascii_casefold(n), mask)
+                                                .iter()
+                                                .any(|oid| ch.ops.contains(oid));
+                                            let flags = match (away, is_op) {
                                                 (true, true) => "G@",
                                                 (true, false) => "G",
                                                 (false, true) => "H@",
@@ -3010,11 +3119,12 @@ where
                             continue;
                         };
                         let reason_s = reason.as_deref().unwrap_or("Killed");
-                        let victim = {
+                        // Org mode: every connection of the account is killed.
+                        let victims = {
                             let g = shared.lock().await;
-                            g.nick_id(&ascii_casefold(target_nick))
+                            g.nick_ids(&ascii_casefold(target_nick))
                         };
-                        let Some(vid) = victim else {
+                        if victims.is_empty() {
                             writer
                                 .write_all(
                                     numeric(
@@ -3027,32 +3137,40 @@ where
                                 )
                                 .await?;
                             continue;
-                        };
+                        }
                         let kill_line = format!(":{prefix} KILL {target_nick} :{reason_s}\r\n");
                         let err = format!(
                             "ERROR :Closing Link: {target_nick} (Killed ({nick_s} ({reason_s})))\r\n"
                         );
                         {
                             let mut g = shared.lock().await;
-                            let chans = g.channels_containing(vid);
+                            let mut chans = std::collections::BTreeSet::new();
                             let mut peers = std::collections::HashSet::new();
-                            for c in &chans {
-                                for id in g.channel_member_ids(c, vid) {
-                                    peers.insert(id);
+                            for &vid in &victims {
+                                for c in g.channels_containing(vid) {
+                                    for id in g.channel_member_ids(&c, vid) {
+                                        peers.insert(id);
+                                    }
+                                    chans.insert(c);
                                 }
                             }
-                            let peers: Vec<_> = peers.into_iter().collect();
+                            let peers: Vec<_> =
+                                peers.into_iter().filter(|p| !victims.contains(p)).collect();
                             let _ = g.fanout_ids(&peers, &kill_line);
-                            let _ = g.fanout_ids(&[vid], &kill_line);
-                            let _ = g.fanout_ids(&[vid], &err);
+                            let _ = g.fanout_ids(&victims, &kill_line);
+                            let _ = g.fanout_ids(&victims, &err);
                             for chan in &chans {
                                 if let Some(ch) = g.channel_mut(chan) {
-                                    ch.remove_member(vid);
+                                    for &vid in &victims {
+                                        ch.remove_member(vid);
+                                    }
                                 }
                             }
-                            let _ = g.clear_nick(vid);
-                            g.clear_session_meta(vid);
-                            g.unregister_outbox(vid);
+                            for &vid in &victims {
+                                let _ = g.clear_nick(vid);
+                                g.clear_session_meta(vid);
+                                g.unregister_outbox(vid);
+                            }
                         }
                         continue;
                     }
@@ -3264,39 +3382,72 @@ where
     }
 
     if let Some(n) = nick {
+        let user_s = user.as_deref().unwrap_or("user");
+        let reason = quit_reason.as_deref().unwrap_or("Connection closed");
+        let quitter = format!("{n}!{user_s}@dsc.local");
         let mut g = shared.lock().await;
-        let _ = g.clear_nick(conn_id);
         if !quit_announced {
-            let user_s = user.as_deref().unwrap_or("user");
-            let reason = quit_reason.as_deref().unwrap_or("Connection closed");
-            let line = format!(":{n}!{user_s}@dsc.local QUIT :{reason}\r\n");
-            let payload: std::sync::Arc<str> = std::sync::Arc::from(line.as_str());
-            for chan in &channels {
-                // Org mode: a connection replaced by a newer one of the same
-                // account was already removed (and its QUIT sent) by
-                // crate::org::claim_nick; do not announce it twice.
-                let still_member = g
-                    .channel(chan)
-                    .map(|c| c.members.contains(&conn_id))
-                    .unwrap_or(false);
-                if org_on && !still_member {
-                    continue;
-                }
-                let ids = g.channel_member_ids(chan, conn_id);
-                let senders = g.clone_outboxes_for(&ids);
-                for tx in senders {
-                    let _ = tx.try_send(std::sync::Arc::clone(&payload));
-                }
-                if let Some(ch) = g.channel_mut(chan) {
-                    ch.remove_member(conn_id);
-                }
-                g.remove_channel_if_empty(chan);
-            }
+            // Org mode: a connection already removed (KILL) is skipped, and
+            // peers hear QUIT only when the account's last connection leaves.
+            announce_departure(&mut g, conn_id, &channels, &quitter, reason, org_on);
         }
+        let _ = g.clear_nick(conn_id);
         g.unregister_outbox(conn_id);
     }
 
     Ok(())
+}
+
+/// Connection `conn_id` (wire prefix `prefix`) is leaving: tell the members of
+/// each channel in `channels`, remove it from them, and unbind its nick.
+///
+/// Org off: one `QUIT :<reason>` per channel, as always. Org mode: a channel
+/// this connection was already removed from (`KILL`) is skipped; while
+/// another connection of the same account is still in a channel, that
+/// channel hears nothing (the nick has not left); when the account is still
+/// online elsewhere but none of its connections is in the channel, members
+/// see `PART` rather than `QUIT`. `QUIT` goes out only when the last
+/// connection of the account leaves.
+fn announce_departure(
+    g: &mut Shared,
+    conn_id: ClientId,
+    channels: &HashSet<String>,
+    prefix: &str,
+    reason: &str,
+    org_on: bool,
+) {
+    let siblings = g.nick_siblings(conn_id);
+    let _ = g.clear_nick(conn_id);
+    let quit: Arc<str> = Arc::from(format!(":{prefix} QUIT :{reason}\r\n"));
+    for chan in channels {
+        let (still_member, account_stays) = g
+            .channel(chan)
+            .map(|c| {
+                (
+                    c.members.contains(&conn_id),
+                    siblings.iter().any(|s| c.members.contains(s)),
+                )
+            })
+            .unwrap_or((false, false));
+        if org_on && !still_member {
+            continue;
+        }
+        if !account_stays {
+            let payload = if siblings.is_empty() {
+                Arc::clone(&quit)
+            } else {
+                Arc::from(format!(":{prefix} PART {chan} :{reason}\r\n"))
+            };
+            let ids = g.channel_member_ids(chan, conn_id);
+            for tx in g.clone_outboxes_for(&ids) {
+                let _ = tx.try_send(Arc::clone(&payload));
+            }
+        }
+        if let Some(ch) = g.channel_mut(chan) {
+            ch.remove_member(conn_id);
+        }
+        g.remove_channel_if_empty(chan);
+    }
 }
 
 /// Releases admission counters and clears this connection's nick/channel state (H-03).

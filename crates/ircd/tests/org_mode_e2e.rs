@@ -327,54 +327,158 @@ async fn org_mode_binds_nick_to_account() {
     );
 }
 
+/// Lines read per step of a multi-connection script, by name.
+type Seen = std::collections::BTreeMap<&'static str, Vec<String>>;
+
+fn seen<'a>(s: &'a Seen, key: &str) -> &'a [String] {
+    s.get(key)
+        .unwrap_or_else(|| panic!("no step {key}"))
+        .as_slice()
+}
+
+async fn wait_for(r: &mut Reader, needle: &str) -> Vec<String> {
+    read_until(r, |l| l.iter().any(|x| x.contains(needle))).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn same_account_reconnect_replaces_stale_connection() {
+async fn same_account_stays_signed_in_on_two_connections() {
     let fx = fixture(true, false, false);
-    let (old, bob_seen, names) = with_three_clients(
+    let shared = Arc::clone(&fx.shared);
+    let s = with_three_clients(
         Arc::clone(&fx.shared),
         |(mut w1, mut r1), (mut w2, mut r2), (mut w3, mut r3)| async move {
+            let mut s = Seen::new();
             login(&mut w1, &mut r1, "alice", ALICE, "").await;
             let _ = join(&mut w1, &mut r1, "#lab").await;
             login(&mut w3, &mut r3, "bob", BOB, "").await;
             let _ = join(&mut w3, &mut r3, "#lab").await;
+            let _ = wait_for(&mut r1, ":bob!bob@dsc.local JOIN").await;
 
-            // Browser reload: a second alice logs in while the first is open.
+            // Second device (or a reload whose old socket is still open):
+            // it signs in next to the first and is put in #lab.
             login(&mut w2, &mut r2, "alice", ALICE, "").await;
-            // The old session gets ERROR and is closed (read to EOF).
-            let old = read_until(&mut r1, |_| false).await;
-            let names = join(&mut w2, &mut r2, "#lab").await;
-            let mut bob_seen = read_until(&mut r3, |l| {
-                l.iter()
-                    .any(|x| x.contains("JOIN") && x.starts_with(":alice!"))
-            })
-            .await;
-            bob_seen.extend(sync(&mut w3, &mut r3, "after").await);
+            s.insert("burst", wait_for(&mut r2, " 366 ").await);
+            s.insert("first_alive", sync(&mut w1, &mut r1, "a1").await);
+            s.insert("bob_quiet", sync(&mut w3, &mut r3, "b1").await);
+            s.insert(
+                "holders",
+                vec![shared.lock().await.nick_ids("alice").len().to_string()],
+            );
+
+            // bob cannot take the nick.
+            w3.write_all(b"NICK alice\r\n").await.unwrap();
+            s.insert("bob_nick", wait_for(&mut r3, " 432 ").await);
+
+            // bob to the channel: both of alice's connections.
+            w3.write_all(b"PRIVMSG #lab :hello alice\r\n")
+                .await
+                .unwrap();
+            s.insert("a1_chan", wait_for(&mut r1, "hello alice").await);
+            s.insert("a2_chan", wait_for(&mut r2, "hello alice").await);
+
+            // alice on connection 1: her other connection and bob get it,
+            // connection 1 gets no copy (no echo-message).
+            w1.write_all(b"PRIVMSG #lab :from laptop\r\nPRIVMSG bob :dm from laptop\r\n")
+                .await
+                .unwrap();
+            s.insert("a1_own", sync(&mut w1, &mut r1, "a2").await);
+            s.insert("a2_mirror", wait_for(&mut r2, "dm from laptop").await);
+            s.insert("bob_got", wait_for(&mut r3, "dm from laptop").await);
+
+            // bob to alice directly: both connections. NAMES lists her once.
+            w3.write_all(b"PRIVMSG alice :dm to alice\r\nNAMES #lab\r\nLIST #lab\r\n")
+                .await
+                .unwrap();
+            s.insert("bob_names", wait_for(&mut r3, " 323 ").await);
+            s.insert("a1_dm", wait_for(&mut r1, "dm to alice").await);
+            s.insert("a2_dm", wait_for(&mut r2, "dm to alice").await);
+
+            // One connection leaves: alice is still there, no QUIT.
+            quit(&mut w1).await;
+            let _ = wait_for(&mut r1, "ERROR ").await;
+            s.insert("bob_after_first", sync(&mut w3, &mut r3, "b2").await);
+            s.insert("a2_after_first", sync(&mut w2, &mut r2, "a3").await);
+            w3.write_all(b"NAMES #lab\r\n").await.unwrap();
+            s.insert("names_after_first", wait_for(&mut r3, " 366 ").await);
+
+            // The last one leaves: now bob sees QUIT.
             quit(&mut w2).await;
+            let _ = wait_for(&mut r2, "ERROR ").await;
+            s.insert("bob_after_last", wait_for(&mut r3, " QUIT ").await);
+            s.insert(
+                "holders_after",
+                vec![shared.lock().await.nick_ids("alice").len().to_string()],
+            );
             quit(&mut w3).await;
-            (old, bob_seen, names)
+            s
         },
     )
     .await;
-    let err = find(&old, "ERROR ");
+
+    let burst = seen(&s, "burst");
+    find(burst, ":alice!alice@dsc.local JOIN :#lab");
     assert!(
-        err.contains("Session replaced by a new connection"),
-        "{err}"
+        find(burst, " 353 ").ends_with(" #lab :@alice bob"),
+        "op, listed once: {burst:?}"
     );
+    assert_eq!(count(seen(&s, "first_alive"), "ERROR"), 0);
+    assert_eq!(count(seen(&s, "first_alive"), " QUIT "), 0);
+    let bob_quiet = seen(&s, "bob_quiet");
     assert_eq!(
-        count(&bob_seen, "QUIT :Session replaced"),
-        1,
-        "one QUIT for the replaced connection: {bob_seen:?}"
+        count(bob_quiet, ":alice!"),
+        0,
+        "no JOIN / QUIT: {bob_quiet:?}"
     );
+    assert_eq!(seen(&s, "holders"), ["2"]);
+
+    assert!(find(seen(&s, "bob_nick"), " 432 ").contains("account name (bob)"));
+
+    for key in ["a1_chan", "a2_chan"] {
+        find(
+            seen(&s, key),
+            ":bob!bob@dsc.local PRIVMSG #lab :hello alice",
+        );
+    }
+    let own = seen(&s, "a1_own");
+    assert_eq!(
+        count(own, "from laptop"),
+        0,
+        "no copy to the sender: {own:?}"
+    );
+    for key in ["a2_mirror", "bob_got"] {
+        let lines = seen(&s, key);
+        find(lines, ":alice!alice@dsc.local PRIVMSG #lab :from laptop");
+        find(lines, ":alice!alice@dsc.local PRIVMSG bob :dm from laptop");
+        assert_eq!(count(lines, "from laptop"), 2, "once each: {lines:?}");
+    }
+
+    let names = seen(&s, "bob_names");
     assert!(
-        bob_seen.iter().position(|l| l.contains(" QUIT ")).unwrap()
-            < bob_seen.iter().position(|l| l.contains(" JOIN ")).unwrap(),
-        "QUIT before the new JOIN: {bob_seen:?}"
+        find(names, " 353 ").ends_with(" #lab :@alice bob"),
+        "{names:?}"
     );
-    let names_line = find(&names, " 353 ");
+    assert!(find(names, " 322 ").contains(" #lab 2 "), "{names:?}");
+    for key in ["a1_dm", "a2_dm"] {
+        find(
+            seen(&s, key),
+            ":bob!bob@dsc.local PRIVMSG alice :dm to alice",
+        );
+    }
+
+    let after_first = seen(&s, "bob_after_first");
+    assert_eq!(count(after_first, " QUIT "), 0, "{after_first:?}");
+    assert_eq!(count(after_first, " PART "), 0, "{after_first:?}");
+    assert_eq!(count(seen(&s, "a2_after_first"), ":alice!"), 0);
+    let names = seen(&s, "names_after_first");
     assert!(
-        names_line.contains("@alice"),
-        "creator keeps op: {names_line}"
+        find(names, " 353 ").ends_with(" #lab :@alice bob"),
+        "{names:?}"
     );
+    let last = seen(&s, "bob_after_last");
+    find(last, ":alice!alice@dsc.local QUIT :bye");
+    assert_eq!(count(last, " QUIT "), 1, "{last:?}");
+    assert_eq!(seen(&s, "holders_after"), ["0"]);
+
     let g = fx.shared.lock().await;
     let lab = g.channel("#lab").unwrap();
     assert_eq!(
@@ -383,6 +487,113 @@ async fn same_account_reconnect_replaces_stale_connection() {
         "QUIT keeps accounts"
     );
     assert!(lab.members.is_empty(), "every connection is gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_connections_join_and_part_together() {
+    let fx = fixture(true, false, true);
+    let s = with_three_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2), (mut w3, mut r3)| async move {
+            let mut s = Seen::new();
+            login(&mut w1, &mut r1, "alice", ALICE, "").await;
+            login(&mut w2, &mut r2, "alice", ALICE, "").await;
+            login(&mut w3, &mut r3, "bob", BOB, "").await;
+            let _ = join(&mut w3, &mut r3, "#new").await;
+
+            // alice joins on connection 1; connection 2 follows.
+            s.insert("a1_join", join(&mut w1, &mut r1, "#new").await);
+            s.insert("a2_follow", wait_for(&mut r2, " 366 ").await);
+            s.insert("bob_join", sync(&mut w3, &mut r3, "b1").await);
+            // Connection 2 now counts #new as joined (TOPIC answers, no 442).
+            w2.write_all(b"TOPIC #new\r\n").await.unwrap();
+            s.insert("a2_topic", wait_for(&mut r2, " #new :").await);
+            // A JOIN on connection 2 of a channel it is already in still
+            // answers that connection, so a client that JOINs after sign-in
+            // is not left waiting. Peers see nothing.
+            s.insert("a2_rejoin", join(&mut w2, &mut r2, "#new").await);
+            s.insert("bob_rejoin", sync(&mut w3, &mut r3, "b2").await);
+
+            // alice parts on connection 2; connection 1 leaves too.
+            w2.write_all(b"PART #new :later\r\n").await.unwrap();
+            s.insert("a1_part", wait_for(&mut r1, " PART ").await);
+            s.insert("bob_part", wait_for(&mut r3, " PART ").await);
+            s.insert("bob_part_more", sync(&mut w3, &mut r3, "b3").await);
+            w1.write_all(b"TOPIC #new\r\n").await.unwrap();
+            s.insert("a1_topic", wait_for(&mut r1, " #new :").await);
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+            quit(&mut w3).await;
+            s
+        },
+    )
+    .await;
+
+    assert!(find(seen(&s, "a1_join"), " 353 ").ends_with(" #new :alice @bob"));
+    let follow = seen(&s, "a2_follow");
+    find(follow, ":alice!alice@dsc.local JOIN :#new");
+    find(follow, " 331 alice #new :No topic is set");
+    assert!(
+        find(follow, " 353 ").ends_with(" #new :alice @bob"),
+        "{follow:?}"
+    );
+    let bob_join = seen(&s, "bob_join");
+    assert_eq!(
+        count(bob_join, ":alice!alice@dsc.local JOIN"),
+        1,
+        "{bob_join:?}"
+    );
+    find(seen(&s, "a2_topic"), " 331 ");
+    find(seen(&s, "a2_rejoin"), ":alice!alice@dsc.local JOIN :#new");
+    assert!(
+        find(seen(&s, "a2_rejoin"), " 353 ").ends_with(" #new :alice @bob"),
+        "{:?}",
+        seen(&s, "a2_rejoin")
+    );
+    assert_eq!(count(seen(&s, "bob_rejoin"), " JOIN "), 0);
+
+    find(
+        seen(&s, "a1_part"),
+        ":alice!alice@dsc.local PART #new :later",
+    );
+    let mut bob_part = seen(&s, "bob_part").to_vec();
+    bob_part.extend_from_slice(seen(&s, "bob_part_more"));
+    assert_eq!(count(&bob_part, " PART "), 1, "{bob_part:?}");
+    find(seen(&s, "a1_topic"), " 442 ");
+
+    let g = fx.shared.lock().await;
+    let ch = g.channel("#new").unwrap();
+    assert_eq!(ch.accounts.members, set(&["bob"]));
+    drop(g);
+    // One JOIN and one PART record for alice: the account joined once.
+    let recs = wait_records(&fx.log_path, 3).await;
+    let alice: Vec<&str> = recs
+        .iter()
+        .filter(|r| r["account"] == "alice")
+        .map(|r| r["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(alice, ["JOIN", "PART"], "{recs:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_off_keeps_one_connection_per_nick() {
+    let fx = fixture(false, false, false);
+    let (first, second) = with_two_clients(
+        Arc::clone(&fx.shared),
+        |(mut w1, mut r1), (mut w2, mut r2)| async move {
+            login(&mut w1, &mut r1, "alice", ALICE, "").await;
+            // Same nick, even signed in to the same account: 433.
+            w2.write_all(b"CAP LS 302\r\nNICK alice\r\n").await.unwrap();
+            let second = wait_for(&mut r2, " 433 ").await;
+            let first = sync(&mut w1, &mut r1, "still-here").await;
+            quit(&mut w1).await;
+            quit(&mut w2).await;
+            (first, second)
+        },
+    )
+    .await;
+    find(&second, " 433 * alice :Nickname is already in use");
+    assert_eq!(count(&first, "ERROR"), 0, "{first:?}");
 }
 
 // --- persistent channels ------------------------------------------------------
@@ -675,11 +886,9 @@ async fn offline_kick_removes_member_account_and_op() {
                 .await
                 .unwrap();
             let mut carol = sync(&mut w2, &mut r2, "carol-kick").await;
-            w1.write_all(
-                b"KICK #lab ghost\r\nKICK #lab Bob :cleanup\r\nKICK #lab bob :again\r\n",
-            )
-            .await
-            .unwrap();
+            w1.write_all(b"KICK #lab ghost\r\nKICK #lab Bob :cleanup\r\nKICK #lab bob :again\r\n")
+                .await
+                .unwrap();
             let alice = sync(&mut w1, &mut r1, "alice-kick").await;
             carol.extend(read_until(&mut r2, |l| l.iter().any(|x| x.contains(" KICK "))).await);
             quit(&mut w1).await;
@@ -824,8 +1033,16 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
         alice.iter().any(|l| l.ends_with(" 324 alice #lab :+ntA")),
         "{alice:?}"
     );
-    assert_eq!(count(&bob, " 404 bob #lab "), 2, "PRIVMSG + NOTICE: {bob:?}");
-    assert_eq!(count(&alice, " 404 alice #lab "), 2, "TAGMSG + PRIVMSG: {alice:?}");
+    assert_eq!(
+        count(&bob, " 404 bob #lab "),
+        2,
+        "PRIVMSG + NOTICE: {bob:?}"
+    );
+    assert_eq!(
+        count(&alice, " 404 alice #lab "),
+        2,
+        "TAGMSG + PRIVMSG: {alice:?}"
+    );
     assert_eq!(count(&alice, "blocked"), 0, "{alice:?}");
     assert_eq!(count(&bob, "blocked3"), 0, "{bob:?}");
     assert_eq!(count(&bob, "TAGMSG"), 0, "{bob:?}");
@@ -839,7 +1056,8 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
     // JOIN, PRIVMSG before, JOIN, ARCHIVE: no records for refused sends.
     let recs = wait_records(&fx.log_path, 4).await;
     assert!(
-        recs.iter().all(|r| !r["text"].as_str().unwrap().contains("blocked")),
+        recs.iter()
+            .all(|r| !r["text"].as_str().unwrap().contains("blocked")),
         "{recs:?}"
     );
     let archive = recs
@@ -852,7 +1070,11 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
 
     // Restart: the flag is persisted.
     let store = fx.org.clone().unwrap();
-    assert!(store.load().unwrap().iter().any(|c| c.name == "#lab" && c.archived));
+    assert!(store
+        .load()
+        .unwrap()
+        .iter()
+        .any(|c| c.name == "#lab" && c.archived));
     let shared2 = build_shared(&fx.cfg, fx.hist.clone(), None, Some(Arc::clone(&store)));
     assert!(shared2.lock().await.channel("#lab").unwrap().archived);
     let (alice, bob) = with_two_clients(
@@ -862,14 +1084,17 @@ async fn archive_blocks_sends_keeps_history_and_persists() {
             let _ = join(&mut w1, &mut r1, "#lab").await;
             login(&mut w2, &mut r2, "bob", BOB, "").await;
             let _ = join(&mut w2, &mut r2, "#lab").await;
-            w2.write_all(b"PRIVMSG #lab :still blocked\r\n").await.unwrap();
+            w2.write_all(b"PRIVMSG #lab :still blocked\r\n")
+                .await
+                .unwrap();
             let mut bob = sync(&mut w2, &mut r2, "b3").await;
             // Non-operator cannot unarchive.
             w2.write_all(b"MODE #lab -A\r\n").await.unwrap();
             bob.extend(sync(&mut w2, &mut r2, "not-op").await);
-            w1.write_all(b"MODE #lab -A\r\nMODE #lab\r\n").await.unwrap();
-            let mut alice =
-                read_until(&mut r1, |l| l.iter().any(|x| x.contains(" 324 "))).await;
+            w1.write_all(b"MODE #lab -A\r\nMODE #lab\r\n")
+                .await
+                .unwrap();
+            let mut alice = read_until(&mut r1, |l| l.iter().any(|x| x.contains(" 324 "))).await;
             bob.extend(read_until(&mut r2, |l| l.iter().any(|x| x.contains("MODE #lab -A"))).await);
             w2.write_all(b"PRIVMSG #lab :after\r\n").await.unwrap();
             bob.extend(sync(&mut w2, &mut r2, "sent").await);
@@ -1164,12 +1389,16 @@ async fn session_ticket_signs_in_and_password_still_works() {
     })
     .await;
     assert!(
-        auth.iter().any(|l| l.contains("You are now logged in as alice")),
+        auth.iter()
+            .any(|l| l.contains("You are now logged in as alice")),
         "{auth:?}"
     );
     assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
     assert_eq!(count(&auth, " 904 "), 0, "{auth:?}");
-    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 alice ")),
+        "{welcome:?}"
+    );
 
     // The account password keeps working next to tickets.
     let (auth, welcome) = with_client(Arc::clone(&fx.shared), 62, |mut w, mut r| async move {
@@ -1180,7 +1409,10 @@ async fn session_ticket_signs_in_and_password_still_works() {
     })
     .await;
     assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
-    assert!(welcome.iter().any(|l| l.contains(" 001 bob ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 bob ")),
+        "{welcome:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1197,8 +1429,18 @@ async fn session_ticket_refused_when_forged_expired_or_misdirected() {
     let cases = [
         (63, "alice", plain("alice", &bad_sig), "bad signature"),
         (64, "alice", plain("alice", &expired), "expired"),
-        (65, "bob", plain("bob", &good), "ticket names another account"),
-        (66, "alice", plain("alice", &other_key), "signed with another secret"),
+        (
+            65,
+            "bob",
+            plain("bob", &good),
+            "ticket names another account",
+        ),
+        (
+            66,
+            "alice",
+            plain("alice", &other_key),
+            "signed with another secret",
+        ),
         (
             67,
             "ghost",
@@ -1207,11 +1449,15 @@ async fn session_ticket_refused_when_forged_expired_or_misdirected() {
         ),
     ];
     for (port, nick, payload, why) in cases {
-        let (auth, end) = with_client(Arc::clone(&fx.shared), port, move |mut w, mut r| async move {
-            let auth = sasl_try(&mut w, &mut r, nick, &payload).await;
-            let end = finish(&mut w, &mut r).await;
-            (auth, end)
-        })
+        let (auth, end) = with_client(
+            Arc::clone(&fx.shared),
+            port,
+            move |mut w, mut r| async move {
+                let auth = sasl_try(&mut w, &mut r, nick, &payload).await;
+                let end = finish(&mut w, &mut r).await;
+                (auth, end)
+            },
+        )
         .await;
         assert_eq!(count(&auth, " 904 "), 1, "{why}: {auth:?}");
         assert_eq!(count(&auth, " 903 "), 0, "{why}: {auth:?}");
@@ -1233,8 +1479,7 @@ async fn session_ticket_login_still_binds_nick_to_account() {
             w.write_all(b"CAP END\r\n").await.unwrap();
             let refused = read_until(&mut r, |l| l.iter().any(|x| x.contains(" 432 "))).await;
             w.write_all(b"NICK alice\r\n").await.unwrap();
-            let welcome =
-                read_until(&mut r, |l| l.iter().any(|x| x.contains(" 001 alice "))).await;
+            let welcome = read_until(&mut r, |l| l.iter().any(|x| x.contains(" 001 alice "))).await;
             quit(&mut w).await;
             (auth, refused, welcome)
         })
@@ -1245,7 +1490,10 @@ async fn session_ticket_login_still_binds_nick_to_account() {
         find(&refused, " 432 ").contains("account name (alice)"),
         "{refused:?}"
     );
-    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 alice ")),
+        "{welcome:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1282,11 +1530,15 @@ async fn revocation_nonce_invalidates_tickets_minted_without_it() {
     let stale_epoch = mint("alice", in_an_hour(), Some("epoch-1"));
     let current = mint("alice", in_an_hour(), Some("epoch-2"));
     for (port, ticket) in [(73, stale), (74, stale_epoch)] {
-        let auth = with_client(Arc::clone(&fx.shared), port, move |mut w, mut r| async move {
-            let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
-            let _ = finish(&mut w, &mut r).await;
-            auth
-        })
+        let auth = with_client(
+            Arc::clone(&fx.shared),
+            port,
+            move |mut w, mut r| async move {
+                let auth = sasl_try(&mut w, &mut r, "alice", &plain("alice", &ticket)).await;
+                let _ = finish(&mut w, &mut r).await;
+                auth
+            },
+        )
         .await;
         assert_eq!(count(&auth, " 904 "), 1, "{auth:?}");
     }
@@ -1298,7 +1550,10 @@ async fn revocation_nonce_invalidates_tickets_minted_without_it() {
     })
     .await;
     assert_eq!(count(&auth, " 903 "), 1, "{auth:?}");
-    assert!(welcome.iter().any(|l| l.contains(" 001 alice ")), "{welcome:?}");
+    assert!(
+        welcome.iter().any(|l| l.contains(" 001 alice ")),
+        "{welcome:?}"
+    );
 }
 
 #[test]
@@ -1322,7 +1577,11 @@ fn startup_refuses_missing_or_loose_session_secret() {
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(err(&conf).contains("group/world"), "world-readable");
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(Config::load_file(&conf).unwrap().org.session_key().is_some());
+    assert!(Config::load_file(&conf)
+        .unwrap()
+        .org
+        .session_key()
+        .is_some());
 
     let nonce = nonce_path(&secret);
     std::fs::write(&nonce, b"epoch-2\n").unwrap();

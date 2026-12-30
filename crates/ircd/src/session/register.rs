@@ -1,5 +1,6 @@
 //! Registration / welcome numerics (H-14).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -8,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tracing::info;
 
+use super::siblings;
 use crate::config::Config;
 use crate::org::{self, NickClaim, RegCheck};
 use crate::state::{ClientId, Shared};
@@ -40,13 +42,17 @@ pub(crate) struct RegInput<'a> {
 ///
 /// Org mode (`[org] enabled`) gates it first: no SASL login → `ERROR` and
 /// close; nick not the account name → `432` and the nick is cleared; nick held
-/// by another account → `433`. A connection of the same account holding the
-/// nick is replaced ([`org::claim_nick`]). Org off: plain [`try_register`].
+/// by another account → `433`. Connections of the same account already
+/// holding the nick keep it and stay connected ([`org::claim_nick`]); after
+/// the welcome, this connection is put in every channel they are in
+/// ([`org::join_sibling_channels`]) and those channels are added to
+/// `channels`. Org off: plain [`try_register`].
 pub(crate) async fn register_step<W>(
     writer: &mut W,
     input: &RegInput<'_>,
     registered: &mut bool,
     nick: &mut Option<String>,
+    channels: &mut HashSet<String>,
 ) -> Result<RegStep>
 where
     W: AsyncWriteExt + Unpin,
@@ -54,6 +60,7 @@ where
     let cfg = input.cfg;
     let server_name = cfg.server.name.as_str();
     let ready = !*registered && !input.cap_negotiating && input.user.is_some();
+    let mut shares_account = false;
     if cfg.org.enabled && ready {
         if let Some(n) = nick.clone() {
             match org::registration_check(input.account, &n) {
@@ -102,11 +109,19 @@ where
                 *nick = None;
                 return Ok(RegStep::Continue);
             }
-            if let NickClaim::Claimed { evicted: Some(old) } = claim {
-                info!(account = %account, old_conn = old, "org: replaced older connection");
+            if let NickClaim::Claimed { others } = claim {
+                shares_account = others > 0;
+                if shares_account {
+                    info!(
+                        account = %account,
+                        others,
+                        "org: account also signed in on other connections"
+                    );
+                }
             }
         }
     }
+    let was_registered = *registered;
     try_register(
         writer,
         server_name,
@@ -122,7 +137,48 @@ where
         cfg.org.enabled,
     )
     .await?;
+    if shares_account && *registered && !was_registered {
+        if let Some(n) = nick.as_deref() {
+            join_account_channels(writer, input, n, channels).await?;
+        }
+    }
     Ok(RegStep::Continue)
+}
+
+/// Org mode: right after the welcome of a connection whose account is
+/// already signed in elsewhere, put it in that account's channels and send
+/// it `JOIN`, topic, and `NAMES` for each. Peers see nothing.
+async fn join_account_channels<W>(
+    writer: &mut W,
+    input: &RegInput<'_>,
+    nick: &str,
+    channels: &mut HashSet<String>,
+) -> Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let joined = {
+        let mut g = input.shared.lock().await;
+        org::join_sibling_channels(&mut g, input.conn_id)
+    };
+    let cfg = input.cfg;
+    let prefix = format!("{nick}!{}@dsc.local", input.user.unwrap_or("user"));
+    for j in joined {
+        let burst = siblings::join_burst(
+            &cfg.server.name,
+            nick,
+            &prefix,
+            &j.channel,
+            j.topic.as_deref(),
+            j.names,
+            cfg.limits.max_line_bytes,
+        );
+        for line in burst {
+            writer.write_all(line.as_bytes()).await?;
+        }
+        channels.insert(j.channel);
+    }
+    Ok(())
 }
 
 pub(crate) async fn try_register<W>(

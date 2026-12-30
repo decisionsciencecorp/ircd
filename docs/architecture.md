@@ -36,7 +36,8 @@ Session logic is split under `crates/ircd/src/session/`:
 |--------|------|
 | `mod.rs` | Connection loop and command dispatch |
 | `cap.rs` | `CAP` and `AUTHENTICATE` |
-| `register.rs` | `001`–`005` and MOTD; the org-mode registration gate (SASL, nick = account, takeover) |
+| `register.rs` | `001`–`005` and MOTD; the org-mode registration gate (SASL, nick = account, shared nick for one account's connections) |
+| `siblings.rs` | Org mode, one account on several connections: the `JOIN` / topic / `NAMES` burst for a connection put in a channel on the account's behalf |
 | `chathistory.rs` | `CHATHISTORY` parsing and `BATCH` framing |
 | `message.rs` | Client-tag relay, `echo-message` recipient sets, and the event-log hooks for accepted messages and SASL-account channel membership |
 | `io.rs` | Line read, flood window, registration and idle deadlines |

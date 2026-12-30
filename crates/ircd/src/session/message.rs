@@ -8,11 +8,11 @@ use ircd_core::tags::{
     client_only_tag_payload, escape_client_tag_block, prepend_tag, prepend_tag_block,
     unix_ms_to_rfc3339,
 };
-use ircd_core::RawLine;
+use ircd_core::{ascii_casefold, RawLine};
 
 use super::cap::has_cap;
 use crate::event_log::{client_tags_map, EventLog, EventRecord};
-use crate::state::ClientId;
+use crate::state::{ClientId, Shared};
 
 /// One accepted PRIVMSG / NOTICE / TAGMSG, as seen by the sender's session.
 pub(super) struct Accepted<'a> {
@@ -79,7 +79,14 @@ pub(super) fn log_membership(
     member_account: Option<&str>,
     channel: &str,
 ) -> bool {
-    log_tagged(log, command, prefix, member_account, channel, &BTreeMap::new())
+    log_tagged(
+        log,
+        command,
+        prefix,
+        member_account,
+        channel,
+        &BTreeMap::new(),
+    )
 }
 
 /// Server tag on an org-mode `JOIN` record: `"1"` when the joining account
@@ -220,19 +227,45 @@ pub(super) fn channel_echo_ids(sender: ClientId, echo: bool) -> Vec<ClientId> {
     }
 }
 
-/// Recipients of a nick-target message: the target connection (`None` for an
-/// offline org account), plus the sender when it enabled `echo-message`. A
-/// message to oneself is delivered once.
+/// Recipients of a nick-target message: every live connection holding the
+/// target nick (`targets`; empty for an offline org account), the sender's
+/// other connections (`own`; org mode: the sender's account signed in
+/// elsewhere sees what it sent), and the sender itself when it enabled
+/// `echo-message` or wrote to its own nick. Each connection once.
 pub(super) fn dm_recipient_ids(
-    target: Option<ClientId>,
+    targets: &[ClientId],
+    own: &[ClientId],
     sender: ClientId,
     echo: bool,
 ) -> Vec<ClientId> {
-    let mut ids: Vec<ClientId> = target.into_iter().collect();
-    if echo && target != Some(sender) {
+    let mut ids: Vec<ClientId> = Vec::with_capacity(targets.len() + own.len() + 1);
+    for id in targets.iter().chain(own) {
+        if *id != sender && !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    if echo || targets.contains(&sender) {
         ids.push(sender);
     }
     ids
+}
+
+/// [`dm_recipient_ids`] for a message from `sender` to nick `target`, as of
+/// now. `online` is false when `target` resolved to an offline org account.
+/// Call with the `Shared` lock held, right before the fanout.
+pub(super) fn dm_fanout_ids(
+    g: &Shared,
+    target: &str,
+    online: bool,
+    sender: ClientId,
+    echo: bool,
+) -> Vec<ClientId> {
+    let targets = if online {
+        g.nick_ids(&ascii_casefold(target))
+    } else {
+        Vec::new()
+    };
+    dm_recipient_ids(&targets, &g.nick_siblings(sender), sender, echo)
 }
 
 pub(super) fn relay_client_tags(
@@ -258,11 +291,44 @@ mod tests {
     fn echo_recipients_never_duplicate_sender() {
         assert_eq!(channel_echo_ids(5, true), vec![5]);
         assert!(channel_echo_ids(5, false).is_empty());
-        assert_eq!(dm_recipient_ids(Some(9), 5, false), vec![9]);
-        assert_eq!(dm_recipient_ids(Some(9), 5, true), vec![9, 5]);
-        assert_eq!(dm_recipient_ids(Some(5), 5, true), vec![5], "self once");
-        assert_eq!(dm_recipient_ids(None, 5, true), vec![5], "offline target");
-        assert!(dm_recipient_ids(None, 5, false).is_empty());
+        assert_eq!(dm_recipient_ids(&[9], &[], 5, false), vec![9]);
+        assert_eq!(dm_recipient_ids(&[9], &[], 5, true), vec![9, 5]);
+        assert_eq!(dm_recipient_ids(&[5], &[], 5, true), vec![5], "self once");
+        assert_eq!(dm_recipient_ids(&[5], &[], 5, false), vec![5], "self");
+        assert_eq!(
+            dm_recipient_ids(&[], &[], 5, true),
+            vec![5],
+            "offline target"
+        );
+        assert!(dm_recipient_ids(&[], &[], 5, false).is_empty());
+    }
+
+    #[test]
+    fn dm_recipients_cover_every_connection_of_both_accounts() {
+        // alice (5, 6) to bob (9, 10): both of bob's, alice's other one.
+        assert_eq!(dm_recipient_ids(&[9, 10], &[6], 5, false), vec![9, 10, 6]);
+        assert_eq!(dm_recipient_ids(&[9, 10], &[6], 5, true), vec![9, 10, 6, 5]);
+        // alice to alice from 5: her other connection, and 5 itself once.
+        assert_eq!(dm_recipient_ids(&[5, 6], &[6], 5, false), vec![6, 5]);
+        // To an offline account: alice's other connection still sees it.
+        assert_eq!(dm_recipient_ids(&[], &[6], 5, false), vec![6]);
+    }
+
+    #[test]
+    fn dm_fanout_ids_reads_shared_state() {
+        use crate::config::Config;
+        use std::sync::Arc;
+        let mut cfg = Config::default();
+        cfg.org.enabled = true;
+        let mut s = Shared::new(Arc::new(cfg), None);
+        for (id, account) in [(1, "alice"), (2, "alice"), (3, "bob")] {
+            s.set_account(id, account.into());
+            s.share_nick(id, account.into());
+        }
+        assert_eq!(dm_fanout_ids(&s, "BOB", true, 1, false), vec![3, 2]);
+        assert_eq!(dm_fanout_ids(&s, "bob", false, 1, false), vec![2]);
+        assert_eq!(dm_fanout_ids(&s, "alice", true, 3, false), vec![1, 2]);
+        assert_eq!(dm_fanout_ids(&s, "alice", true, 2, true), vec![1, 2]);
     }
 
     #[test]
@@ -460,8 +526,20 @@ mod tests {
         let log = EventLog::open(&path).unwrap();
         assert!(!log_join(None, "a!u@h", Some("alice"), "#c", Some(true)));
         assert!(log_join(Some(&log), "a!u@h", Some("alice"), "#c", None));
-        assert!(log_join(Some(&log), "a!u@h", Some("alice"), "#c", Some(true)));
-        assert!(log_join(Some(&log), "b!u@h", Some("bob"), "#c", Some(false)));
+        assert!(log_join(
+            Some(&log),
+            "a!u@h",
+            Some("alice"),
+            "#c",
+            Some(true)
+        ));
+        assert!(log_join(
+            Some(&log),
+            "b!u@h",
+            Some("bob"),
+            "#c",
+            Some(false)
+        ));
         assert!(log_op(Some(&log), true, "a!u@h", "bob", "#c"));
         assert!(log_op(Some(&log), false, "a!u@h", "bob", "#c"));
         drop(log);

@@ -1,5 +1,6 @@
 //! Shared server state: channels, nicks, admission, member-targeted outboxes.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -241,8 +242,10 @@ pub const OUTBOX_CAP: usize = 64;
 /// Global server state. Fields are private (H-14); mutate via invariant methods.
 pub struct Shared {
     next_id: ClientId,
-    /// Display nick (casefolded key) → connection id
-    nicks: HashMap<String, ClientId>,
+    /// Display nick (casefolded key) → connections holding it, oldest first.
+    /// Exactly one outside org mode. In org mode every live connection of an
+    /// account shares the account nick (docs/protocol.md § Org mode).
+    nicks: HashMap<String, Vec<ClientId>>,
     /// Connection id → current display nick
     id_to_nick: HashMap<ClientId, String>,
     channels: HashMap<String, ChannelState>,
@@ -402,8 +405,7 @@ impl Shared {
                 *target = new.to_string();
             }
         }
-        self.channel_aliases
-            .remove(&ircd_core::ascii_casefold(new));
+        self.channel_aliases.remove(&ircd_core::ascii_casefold(new));
         self.channel_aliases
             .insert(ircd_core::ascii_casefold(old), new.to_string());
         self.renames.fetch_add(1, Ordering::Relaxed);
@@ -465,8 +467,49 @@ impl Shared {
             .collect()
     }
 
+    /// The oldest live connection holding the nick. Org mode: one of possibly
+    /// several connections of the account; use [`Self::nick_ids`] to reach all.
     pub fn nick_id(&self, folded_key: &str) -> Option<ClientId> {
-        self.nicks.get(folded_key).copied()
+        self.nicks
+            .get(folded_key)
+            .and_then(|ids| ids.first().copied())
+    }
+
+    /// Every live connection holding the nick, oldest first. Empty when free.
+    pub fn nick_ids(&self, folded_key: &str) -> Vec<ClientId> {
+        self.nicks.get(folded_key).cloned().unwrap_or_default()
+    }
+
+    /// The other live connections sharing `id`'s nick (org mode: the same
+    /// account signed in elsewhere). Always empty outside org mode.
+    pub fn nick_siblings(&self, id: ClientId) -> Vec<ClientId> {
+        let Some(nick) = self.id_to_nick.get(&id) else {
+            return Vec::new();
+        };
+        self.nicks
+            .get(&ircd_core::ascii_casefold(nick))
+            .map(|ids| ids.iter().copied().filter(|o| *o != id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Connections holding the nick that are members of `channel`.
+    pub fn nick_member_ids(&self, folded_key: &str, channel: &str) -> Vec<ClientId> {
+        let (Some(ch), Some(ids)) = (self.channels.get(channel), self.nicks.get(folded_key)) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .copied()
+            .filter(|id| ch.members.contains(id))
+            .collect()
+    }
+
+    /// Both connections are signed in to the same account (ASCII
+    /// case-insensitive). False when either has no account.
+    pub fn same_account(&self, a: ClientId, b: ClientId) -> bool {
+        match (self.account_name(a), self.account_name(b)) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => false,
+        }
     }
 
     /// Resolve a folded nick and that connection's SASL account in one lookup
@@ -480,30 +523,59 @@ impl Shared {
         self.id_to_nick.get(&id).map(String::as_str)
     }
 
+    /// Bind `nick` to `id` as its only holder.
     pub fn set_nick(&mut self, id: ClientId, nick: String) {
         let key = ircd_core::ascii_casefold(&nick);
-        self.nicks.insert(key, id);
+        self.nicks.insert(key, vec![id]);
         self.id_to_nick.insert(id, nick);
     }
 
-    /// Drop previous nick key for `id`, then bind `nick`.
+    /// Bind `nick` to `id` next to the connections already holding it. Org
+    /// mode only: callers check first that every holder is the same account
+    /// ([`crate::org::claim_nick`]).
+    pub fn share_nick(&mut self, id: ClientId, nick: String) {
+        let ids = self
+            .nicks
+            .entry(ircd_core::ascii_casefold(&nick))
+            .or_default();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        self.id_to_nick.insert(id, nick);
+    }
+
+    /// Remove `id` from the holders of `folded_key`; drop the key when empty.
+    fn unbind_nick_key(&mut self, id: ClientId, folded_key: &str) {
+        if let Some(ids) = self.nicks.get_mut(folded_key) {
+            ids.retain(|o| *o != id);
+            if ids.is_empty() {
+                self.nicks.remove(folded_key);
+            }
+        }
+    }
+
+    /// Release `id`'s hold on its previous nick, then bind `nick`. Callers
+    /// check first that `nick` is free, held by `id`, or (org mode) held only
+    /// by connections of the same account.
     pub fn replace_nick(&mut self, id: ClientId, old_nick: Option<&str>, nick: String) {
         if let Some(old) = old_nick {
-            self.nicks.remove(&ircd_core::ascii_casefold(old));
+            self.unbind_nick_key(id, &ircd_core::ascii_casefold(old));
         }
-        self.set_nick(id, nick);
+        self.share_nick(id, nick);
     }
 
     pub fn ensure_nick_indexed(&mut self, id: ClientId, nick: &str) {
         self.id_to_nick.insert(id, nick.to_string());
         self.nicks
             .entry(ircd_core::ascii_casefold(nick))
-            .or_insert(id);
+            .or_insert_with(|| vec![id]);
     }
 
+    /// Unbind `id` from its nick. Other connections sharing the nick (org
+    /// mode) keep it.
     pub fn clear_nick(&mut self, id: ClientId) -> Option<String> {
         let nick = self.id_to_nick.remove(&id)?;
-        self.nicks.remove(&ircd_core::ascii_casefold(&nick));
+        self.unbind_nick_key(id, &ircd_core::ascii_casefold(&nick));
         Some(nick)
     }
 
@@ -611,8 +683,39 @@ impl Shared {
     }
 
     /// Snapshot NAMES inputs for a channel (thin — sort/format after lock drop) (C10).
+    ///
+    /// Org mode: a nick held by several connections of one account is listed
+    /// once, as an operator if any of those connections is one.
     pub fn names_thin(&self, channel: &str) -> Option<NamesThin> {
         let ch = self.channels.get(channel)?;
+        if self.org_enabled() {
+            // Row index and the connection whose spelling it shows (the
+            // oldest, so the output does not depend on set order).
+            let mut rows: Vec<(String, bool)> = Vec::with_capacity(ch.members.len());
+            let mut seen: HashMap<String, (usize, ClientId)> =
+                HashMap::with_capacity(ch.members.len());
+            for id in &ch.members {
+                let Some(nick) = self.id_to_nick.get(id) else {
+                    continue;
+                };
+                let op = ch.ops.contains(id);
+                match seen.entry(ircd_core::ascii_casefold(nick)) {
+                    Entry::Occupied(mut e) => {
+                        let (row, shown) = *e.get();
+                        rows[row].1 |= op;
+                        if *id < shown {
+                            rows[row].0 = nick.clone();
+                            e.insert((row, *id));
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert((rows.len(), *id));
+                        rows.push((nick.clone(), op));
+                    }
+                }
+            }
+            return Some(NamesThin { rows });
+        }
         let rows: Vec<(String, bool)> = ch
             .members
             .iter()
@@ -657,16 +760,18 @@ impl Shared {
     }
 
     /// WHO/list helpers: (display_nick, ClientId) for all registered nicks.
+    /// One row per nick (org mode: its oldest connection).
     pub fn nick_entries(&self) -> Vec<(String, ClientId)> {
         self.nicks
             .iter()
-            .map(|(key, id)| {
+            .filter_map(|(key, ids)| {
+                let id = *ids.first()?;
                 let display = self
                     .id_to_nick
-                    .get(id)
+                    .get(&id)
                     .cloned()
                     .unwrap_or_else(|| key.clone());
-                (display, *id)
+                Some((display, id))
             })
             .collect()
     }
@@ -696,13 +801,32 @@ impl Shared {
             .map(|(name, ch)| {
                 (
                     name.clone(),
-                    ch.members.len(),
+                    self.visible_member_count(ch),
                     ch.topic.clone().unwrap_or_default(),
                 )
             })
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
+    }
+
+    /// Members as peers see them: connections, except that in org mode the
+    /// connections of one account count once.
+    fn visible_member_count(&self, ch: &ChannelState) -> usize {
+        if !self.org_enabled() {
+            return ch.members.len();
+        }
+        let mut nicks: HashSet<String> = HashSet::with_capacity(ch.members.len());
+        let mut unnamed = 0;
+        for id in &ch.members {
+            match self.id_to_nick.get(id) {
+                Some(n) => {
+                    nicks.insert(ircd_core::ascii_casefold(n));
+                }
+                None => unnamed += 1,
+            }
+        }
+        nicks.len() + unnamed
     }
 
     /// WHOIS channel list with `@` for ops.
@@ -742,6 +866,36 @@ impl Shared {
             .filter(|id| *id != skip)
             .collect();
         self.fanout_ids(&ids, line)
+    }
+
+    /// Announce `joiner`'s JOIN of `channel`.
+    ///
+    /// `quiet`: another connection of the same account was already in the
+    /// channel, so peers already see the nick and get nothing. `siblings`:
+    /// the account's other connections that this JOIN just added to the
+    /// channel; they get `burst` (JOIN, topic, NAMES) instead of `line`.
+    /// Outside org mode `quiet` is false and `siblings` empty, which is
+    /// [`Self::fanout_channel`].
+    pub fn fanout_join(
+        &self,
+        channel: &str,
+        line: &str,
+        joiner: ClientId,
+        quiet: bool,
+        siblings: &[ClientId],
+        burst: &[String],
+    ) {
+        if !quiet {
+            let peers: Vec<ClientId> = self
+                .channel_member_ids(channel, joiner)
+                .into_iter()
+                .filter(|id| !siblings.contains(id))
+                .collect();
+            let _ = self.fanout_ids(&peers, line);
+        }
+        for l in burst {
+            let _ = self.fanout_ids(siblings, l);
+        }
     }
 
     /// Admit a new connection under `[limits]`, or return a rejection reason.
@@ -830,6 +984,92 @@ mod tests {
             s.nick_id_with_account("bob"),
             Some((3, Some("bobacct".to_string())))
         );
+    }
+
+    fn org_shared() -> Shared {
+        let mut cfg = Config::default();
+        cfg.org.enabled = true;
+        Shared::new(Arc::new(cfg), None)
+    }
+
+    #[test]
+    fn shared_nick_helpers_track_every_connection() {
+        let mut s = org_shared();
+        s.share_nick(1, "alice".into());
+        s.share_nick(2, "Alice".into());
+        s.share_nick(2, "Alice".into()); // idempotent
+        s.set_nick(3, "bob".into());
+        assert_eq!(s.nick_ids("alice"), vec![1, 2]);
+        assert_eq!(s.nick_id("alice"), Some(1));
+        assert_eq!(s.nick_siblings(2), vec![1]);
+        assert!(s.nick_siblings(3).is_empty());
+        assert!(s.nick_siblings(99).is_empty(), "unknown connection");
+        assert!(s.nick_ids("carol").is_empty());
+        assert!(!s.same_account(1, 2), "no accounts set");
+        s.set_account(1, "alice".into());
+        s.set_account(2, "ALICE".into());
+        assert!(s.same_account(1, 2));
+        assert_eq!(s.nick_entries().len(), 2, "one row per nick");
+
+        s.channel_or_default("#c".into()).members.extend([2, 3]);
+        assert_eq!(s.nick_member_ids("alice", "#c"), vec![2]);
+        assert!(s.nick_member_ids("alice", "#none").is_empty());
+        assert!(s.nick_member_ids("carol", "#c").is_empty());
+
+        // A case change by one connection keeps the other's hold.
+        s.replace_nick(1, Some("alice"), "ALICE".into());
+        assert_eq!(s.nick_ids("alice"), vec![2, 1]);
+        assert_eq!(s.clear_nick(2).as_deref(), Some("Alice"));
+        assert_eq!(s.nick_ids("alice"), vec![1]);
+        assert_eq!(s.clear_nick(1).as_deref(), Some("ALICE"));
+        assert!(!s.has_nick_key("alice"));
+    }
+
+    #[test]
+    fn org_names_and_list_count_an_account_once() {
+        let mut s = org_shared();
+        s.share_nick(4, "Alice".into());
+        s.share_nick(1, "alice".into());
+        s.set_nick(2, "bob".into());
+        let ch = s.channel_or_default("#c".into());
+        ch.members.extend([1, 2, 4, 9]); // 9: no nick yet
+        ch.ops.insert(4);
+        let names = s.names_snapshot("#c").unwrap().format_prefixed();
+        assert_eq!(names, "@alice bob", "oldest spelling, op from any");
+        assert_eq!(s.list_rows(None)[0].1, 3, "alice once, bob, unnamed 9");
+
+        // Org off: one row per connection, as before.
+        let mut s = Shared::new(Arc::new(Config::default()), None);
+        s.set_nick(1, "a".into());
+        s.set_nick(2, "b".into());
+        s.channel_or_default("#c".into()).members.extend([1, 2]);
+        assert_eq!(s.list_rows(None)[0].1, 2);
+        assert_eq!(s.names_snapshot("#c").unwrap().format_prefixed(), "a b");
+    }
+
+    #[tokio::test]
+    async fn fanout_join_quiet_and_sibling_burst() {
+        let mut s = org_shared();
+        let mut rx = HashMap::new();
+        for id in [1, 2, 3] {
+            let (tx, r) = mpsc::channel::<std::sync::Arc<str>>(8);
+            s.register_outbox(id, tx);
+            rx.insert(id, r);
+        }
+        s.channel_or_default("#c".into()).members.extend([1, 2, 3]);
+        // 1 joined; 2 is its account's other connection, added by the JOIN.
+        let burst = vec!["B1\r\n".to_string(), "B2\r\n".to_string()];
+        s.fanout_join("#c", "J\r\n", 1, false, &[2], &burst);
+        assert_eq!(&*rx.get_mut(&3).unwrap().try_recv().unwrap(), "J\r\n");
+        assert!(rx.get_mut(&3).unwrap().try_recv().is_err());
+        let two = rx.get_mut(&2).unwrap();
+        assert_eq!(&*two.try_recv().unwrap(), "B1\r\n");
+        assert_eq!(&*two.try_recv().unwrap(), "B2\r\n");
+        assert!(two.try_recv().is_err(), "no plain JOIN for the sibling");
+        assert!(rx.get_mut(&1).unwrap().try_recv().is_err());
+        // Account already present: peers hear nothing.
+        s.fanout_join("#c", "J\r\n", 1, true, &[], &[]);
+        assert!(rx.get_mut(&3).unwrap().try_recv().is_err());
     }
 
     #[test]

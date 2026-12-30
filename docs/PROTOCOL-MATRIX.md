@@ -139,7 +139,7 @@ Off by default; with it off none of these rows change behavior. Manual: [protoco
 |---------|--------|----------|
 | Registration requires SASL (`ERROR` otherwise) | PASS | `org_mode_e2e::org_mode_requires_sasl` |
 | Nick = account name (`432`), case change allowed | PASS | `org_mode_binds_nick_to_account` |
-| Same account reconnect replaces the older connection (one `QUIT`, `ERROR` to the old one) | PASS | `same_account_reconnect_replaces_stale_connection`, `org.rs` unit tests |
+| One account on several connections: nobody is disconnected; messages reach every connection and the sender's other ones; one `JOIN` / `NAMES` entry; `QUIT` only when the last leaves; `JOIN` / `PART` follow across connections; another account still cannot take the nick | PASS | `org_mode_e2e::same_account_stays_signed_in_on_two_connections`, `account_connections_join_and_part_together`, `org_off_keeps_one_connection_per_nick`; `org.rs` / `state.rs` / `session/message.rs` / `session/siblings.rs` unit tests. Compile host 2026-12-30. |
 | Persistent channels: topic, `+n`/`+t`/`+i`, bans, member / operator / invited accounts in SQLite | PASS | `channels_persist_across_restart_with_ops_and_modes`, `org.rs` store tests |
 | Creator account is operator; operator accounts re-opped on join; `MODE ±o` persisted | PASS | same, plus `org.rs` |
 | `+i` admits member and invited accounts; INVITE of an offline account | PASS | `invite_only_admits_members_after_disconnect_and_offline_invites` |

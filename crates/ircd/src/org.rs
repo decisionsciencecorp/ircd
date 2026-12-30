@@ -6,7 +6,8 @@
 //! With it on:
 //!
 //! - registration requires a SASL login, and the nick must equal the account
-//!   name; a second connection of the same account replaces the first;
+//!   name; several connections of one account may be signed in at once and
+//!   share that nick ([`claim_nick`], [`join_sibling_channels`]);
 //! - channels are persistent: name, topic, `+n` / `+t` / `+i`, the archived
 //!   flag (`+A`, read-only), bans, member accounts, operator accounts, and
 //!   invited accounts live in a SQLite file and are loaded at startup;
@@ -43,14 +44,12 @@ use tracing::{info, warn};
 
 use crate::config::AccountSection;
 use crate::fs_perms::{ensure_private_dir, ensure_private_file, read_private_file};
-use crate::state::{ChannelState, ClientId, Shared};
+use crate::state::{ChannelState, ClientId, NamesThin, Shared};
 
 /// Client tag marking a channel or direct `PRIVMSG` as an edit of `<msgid>`.
 pub const EDIT_TAG: &str = "+dsc/edit";
 /// Client tag marking a `TAGMSG` as a delete of `<msgid>`.
 pub const DELETE_TAG: &str = "+dsc/delete";
-/// `QUIT` / `ERROR` reason when a newer connection of the same account wins.
-pub const TAKEOVER_REASON: &str = "Session replaced by a new connection";
 /// Group direct message channels: never renamed, on either side of a `RENAME`.
 pub const GDM_PREFIX: &str = "#gdm-";
 
@@ -323,7 +322,14 @@ fn write_channel(tx: &Connection, ch: &PersistedChannel) -> rusqlite::Result<()>
     tx.execute(
         "INSERT OR REPLACE INTO org_channel (name, topic, mode_n, mode_t, mode_i, archived)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![ch.name, ch.topic, ch.mode_n, ch.mode_t, ch.mode_i, ch.archived],
+        params![
+            ch.name,
+            ch.topic,
+            ch.mode_n,
+            ch.mode_t,
+            ch.mode_i,
+            ch.archived
+        ],
     )?;
     tx.execute(
         "DELETE FROM org_channel_account WHERE channel = ?1",
@@ -498,6 +504,32 @@ pub fn join_grants_op(
         ch.accounts.ops.insert(a.to_string());
     }
     ch.accounts.ops.contains(a)
+}
+
+/// Org mode JOIN, right after the joiner entered `ch`: the account's other
+/// live connections (`siblings`) follow it in, as operators when `op`, up to
+/// `limit` members. Returns whether one of them was already in the channel
+/// (then peers already see the nick and get no `JOIN`), and the ones added.
+pub fn join_siblings(
+    ch: &mut ChannelState,
+    siblings: &[ClientId],
+    op: bool,
+    limit: usize,
+) -> (bool, Vec<ClientId>) {
+    let present = siblings.iter().any(|s| ch.members.contains(s));
+    let mut added = Vec::new();
+    for s in siblings {
+        if ch.members.contains(s) || ch.members.len() >= limit {
+            continue;
+        }
+        ch.members.insert(*s);
+        ch.invites.remove(s);
+        if op {
+            ch.ops.insert(*s);
+        }
+        added.push(*s);
+    }
+    (present, added)
 }
 
 /// PART or KICK: the account stops being a member. Operator status is kept,
@@ -790,31 +822,86 @@ pub fn nick_refusal(account: Option<&str>, nick: &str) -> Option<String> {
 /// Result of binding a nick at org-mode registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NickClaim {
-    /// Bound; `evicted` is the older connection of the same account, if any.
-    Claimed { evicted: Option<ClientId> },
+    /// Bound. `others` is how many other live connections of the same
+    /// account already held it; they stay connected and share the nick.
+    Claimed { others: usize },
     /// Held by a connection of another account (`433`).
     Taken,
 }
 
-/// Bind `nick` to `conn_id`. If another connection of the same `account`
-/// holds it (a browser reload), that connection is disconnected first.
+/// Bind `nick` to `conn_id`. Connections of the same `account` that already
+/// hold it (another device, a browser reload whose old socket has not timed
+/// out yet) keep it too: nobody is disconnected. A holder of any other
+/// account makes the nick [`NickClaim::Taken`].
 pub fn claim_nick(g: &mut Shared, conn_id: ClientId, nick: &str, account: &str) -> NickClaim {
-    let mut evicted = None;
-    if let Some(holder) = g.nick_id(&ascii_casefold(nick)) {
-        if holder != conn_id {
-            let same_account = g
-                .account_name(holder)
-                .map(|a| a.eq_ignore_ascii_case(account))
-                .unwrap_or(false);
-            if !same_account {
-                return NickClaim::Taken;
-            }
-            evict(g, holder, TAKEOVER_REASON);
-            evicted = Some(holder);
+    let mut others = 0;
+    for holder in g.nick_ids(&ascii_casefold(nick)) {
+        if holder == conn_id {
+            continue;
+        }
+        let same_account = g
+            .account_name(holder)
+            .map(|a| a.eq_ignore_ascii_case(account))
+            .unwrap_or(false);
+        if !same_account {
+            return NickClaim::Taken;
+        }
+        others += 1;
+    }
+    g.share_nick(conn_id, nick.to_string());
+    NickClaim::Claimed { others }
+}
+
+/// One channel a newly registered connection joined because another
+/// connection of its account was already in it ([`join_sibling_channels`]).
+#[derive(Debug, Clone)]
+pub struct SiblingJoin {
+    pub channel: String,
+    pub topic: Option<String>,
+    pub names: NamesThin,
+}
+
+/// Org mode, right after [`claim_nick`] under the same lock: add `conn_id`
+/// to every channel that another live connection of its account is in, as
+/// an operator where one of them is. Peers see no `JOIN` (the nick is
+/// already there) and nothing is persisted or logged (account membership is
+/// unchanged). The caller sends each returned channel's `JOIN`, topic, and
+/// `NAMES` to the new connection only. Channels at `max_members_per_channel`
+/// are skipped. In name order.
+pub fn join_sibling_channels(g: &mut Shared, conn_id: ClientId) -> Vec<SiblingJoin> {
+    let siblings = g.nick_siblings(conn_id);
+    let mut wanted: BTreeMap<String, bool> = BTreeMap::new();
+    for s in &siblings {
+        for chan in g.channels_containing(*s) {
+            let op = g.channel(&chan).map(|c| c.is_op(*s)).unwrap_or(false);
+            *wanted.entry(chan).or_insert(false) |= op;
         }
     }
-    g.set_nick(conn_id, nick.to_string());
-    NickClaim::Claimed { evicted }
+    let limit = g.config().limits.max_members_per_channel;
+    let mut out = Vec::with_capacity(wanted.len());
+    for (chan, op) in wanted {
+        let topic = match g.channel_mut(&chan) {
+            Some(ch) if ch.members.contains(&conn_id) => continue,
+            Some(ch) if ch.members.len() >= limit => continue,
+            Some(ch) => {
+                ch.members.insert(conn_id);
+                ch.invites.remove(&conn_id);
+                if op {
+                    ch.ops.insert(conn_id);
+                }
+                ch.topic.clone()
+            }
+            None => continue,
+        };
+        if let Some(names) = g.names_thin(&chan) {
+            out.push(SiblingJoin {
+                channel: chan,
+                topic,
+                names,
+            });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,31 +1109,6 @@ pub fn ticket_login<'a>(
     accounts
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(ticket_account))
-}
-
-/// Disconnect `victim` now, under the caller's lock: channel peers get one
-/// `QUIT`, the victim gets `ERROR` (its session closes on it), and its nick,
-/// live memberships, and outbox are released. Account membership is kept.
-fn evict(g: &mut Shared, victim: ClientId, reason: &str) {
-    let nick = g.display_nick(victim).unwrap_or("*").to_string();
-    let user = g.username(victim).unwrap_or("user").to_string();
-    let quit = format!(":{nick}!{user}@dsc.local QUIT :{reason}\r\n");
-    let chans = g.channels_containing(victim);
-    let mut peers = HashSet::new();
-    for chan in &chans {
-        peers.extend(g.channel_member_ids(chan, victim));
-    }
-    let peers: Vec<ClientId> = peers.into_iter().collect();
-    let _ = g.fanout_ids(&peers, &quit);
-    let error = format!("ERROR :Closing Link: {nick} ({reason})\r\n");
-    let _ = g.fanout_ids(&[victim], &error);
-    for chan in &chans {
-        if let Some(ch) = g.channel_mut(chan) {
-            ch.remove_member(victim);
-        }
-    }
-    let _ = g.clear_nick(victim);
-    g.unregister_outbox(victim);
 }
 
 #[cfg(test)]
@@ -1399,7 +1461,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claim_nick_evicts_same_account_only() {
+    async fn claim_nick_shares_with_same_account_and_refuses_others() {
         let mut s = Shared::new(org_cfg(), None);
         let (old_tx, mut old_rx) = mpsc::channel(8);
         let (peer_tx, mut peer_rx) = mpsc::channel(8);
@@ -1415,39 +1477,78 @@ mod tests {
         }
         s.channel_mut("#lab").unwrap().ops.insert(1);
 
-        // A different account cannot take "bob".
+        // A different account cannot take "bob", nor "alice".
         assert_eq!(claim_nick(&mut s, 3, "bob", "alice"), NickClaim::Taken);
-        assert_eq!(s.nick_id("bob"), Some(2));
+        assert_eq!(s.nick_ids("bob"), vec![2]);
+        assert_eq!(claim_nick(&mut s, 4, "alice", "bob"), NickClaim::Taken);
 
-        // Same account (any case) replaces the stale connection.
+        // Same account (any case): shares the nick, nobody is disconnected.
+        s.set_account(3, "ALICE".into());
         assert_eq!(
             claim_nick(&mut s, 3, "Alice", "ALICE"),
-            NickClaim::Claimed { evicted: Some(1) }
+            NickClaim::Claimed { others: 1 }
         );
-        assert_eq!(s.nick_id("alice"), Some(3));
+        assert_eq!(s.nick_ids("alice"), vec![1, 3]);
+        assert_eq!(s.nick_id("alice"), Some(1), "oldest connection first");
+        assert_eq!(s.nick_siblings(1), vec![3]);
+        assert_eq!(s.nick_siblings(3), vec![1]);
+        assert!(s.nick_siblings(2).is_empty());
+        assert_eq!(s.display_nick(1), Some("alice"));
         assert_eq!(s.display_nick(3), Some("Alice"));
-        assert_eq!(s.display_nick(1), None);
-        assert_eq!(s.account_name(1), None);
-        let ch = s.channel("#lab").unwrap();
-        assert!(!ch.members.contains(&1) && !ch.ops.contains(&1));
-        assert_eq!(
-            &*peer_rx.try_recv().unwrap(),
-            ":alice!a@dsc.local QUIT :Session replaced by a new connection\r\n"
-        );
-        let err = old_rx.try_recv().unwrap();
-        assert!(err.starts_with("ERROR :Closing Link: alice ("), "{err}");
-        // Outbox released: the old session sees end-of-stream after ERROR.
-        assert!(old_rx.recv().await.is_none());
+        assert_eq!(s.account_name(1), Some("alice"));
+        assert!(s.same_account(1, 3) && !s.same_account(1, 2));
+        assert!(s.channel("#lab").unwrap().members.contains(&1));
+        assert!(peer_rx.try_recv().is_err(), "no QUIT to peers");
+        assert!(old_rx.try_recv().is_err(), "no ERROR to the older one");
 
-        // Free nick, or one already held by this connection: no eviction.
+        // The new connection joins the account's channels, as op.
+        let joined = join_sibling_channels(&mut s, 3);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].channel, "#lab");
+        let lab = s.channel("#lab").unwrap();
+        assert!(lab.members.contains(&3) && lab.ops.contains(&3));
+        let names = joined[0].names.clone().into_names_snapshot();
+        assert_eq!(names.format_prefixed(), "@alice bob", "alice listed once");
+        assert_eq!(s.list_rows(None)[0].1, 2, "LIST counts alice once");
+        // Already in: nothing more.
+        assert!(join_sibling_channels(&mut s, 3).is_empty());
+        // A connection with no siblings joins nothing.
+        assert!(join_sibling_channels(&mut s, 2).is_empty());
+
+        // One connection leaves: the other keeps the nick.
+        assert_eq!(s.clear_nick(1).as_deref(), Some("alice"));
+        assert_eq!(s.nick_ids("alice"), vec![3]);
+        assert_eq!(s.clear_nick(3).as_deref(), Some("Alice"));
+        assert!(!s.has_nick_key("alice"));
+
+        // Free nick, or one already held by this connection.
         assert_eq!(
             claim_nick(&mut s, 4, "carol", "carol"),
-            NickClaim::Claimed { evicted: None }
+            NickClaim::Claimed { others: 0 }
         );
         assert_eq!(
             claim_nick(&mut s, 4, "carol", "carol"),
-            NickClaim::Claimed { evicted: None }
+            NickClaim::Claimed { others: 0 }
         );
+        assert_eq!(s.nick_ids("carol"), vec![4]);
+    }
+
+    #[test]
+    fn join_sibling_channels_respects_member_limit() {
+        let mut cfg = Config::default();
+        cfg.org.enabled = true;
+        cfg.limits.max_members_per_channel = 1;
+        let mut s = Shared::new(Arc::new(cfg), None);
+        for id in [1, 2] {
+            s.set_account(id, "alice".into());
+            assert!(matches!(
+                claim_nick(&mut s, id, "alice", "alice"),
+                NickClaim::Claimed { .. }
+            ));
+        }
+        s.channel_or_default("#full".into()).members.insert(1);
+        assert!(join_sibling_channels(&mut s, 2).is_empty());
+        assert!(!s.channel("#full").unwrap().members.contains(&2));
     }
 
     const SECRET: &[u8] = b"test-only-secret-0123456789abcdefABCDEF";
@@ -1516,7 +1617,11 @@ mod tests {
             format!("dsc-t1.alice.2000000001.{sig}"),
             format!("dsc-t1.Alice.2000000000.{sig}"),
         ] {
-            assert_eq!(k.verify(&forged, 0), Err(TicketError::BadSignature), "{forged}");
+            assert_eq!(
+                k.verify(&forged, 0),
+                Err(TicketError::BadSignature),
+                "{forged}"
+            );
         }
         // Another secret, or a nonce the ticket was not signed with.
         let other = SessionKey::new(&[7u8; 32], None).unwrap();
@@ -1722,21 +1827,43 @@ mod tests {
             check_rename(s, &r)
         }
         assert_eq!(check(&s, req(1, "#none", "#x")), Err(NoSuchChannel));
-        assert_eq!(check(&s, req(1, "#secret", "#x")), Err(NoSuchChannel), "hidden");
+        assert_eq!(
+            check(&s, req(1, "#secret", "#x")),
+            Err(NoSuchChannel),
+            "hidden"
+        );
         assert_eq!(check(&s, req(1, "#taken", "#x")), Err(NotOnChannel));
         assert_eq!(check(&s, req(2, "#lab", "#x")), Err(NotOperator));
         let mut oper = req(2, "#lab", "#x");
         oper.is_oper = true;
         assert_eq!(check(&s, oper), Ok(()), "IRC operator on the channel");
-        assert!(matches!(check(&s, req(1, "#gdm-ab", "#x")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "#GDM-x")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#arch", "#x")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "nohash")), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "#a b")), Err(CannotRename(_))));
+        assert!(matches!(
+            check(&s, req(1, "#gdm-ab", "#x")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "#GDM-x")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#arch", "#x")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "nohash")),
+            Err(CannotRename(_))
+        ));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "#a b")),
+            Err(CannotRename(_))
+        ));
         let mut short = req(1, "#lab", "#toolong");
         short.max_channel_length = 4;
         assert!(matches!(check(&s, short), Err(CannotRename(_))));
-        assert!(matches!(check(&s, req(1, "#lab", "#lab")), Err(CannotRename(_))));
+        assert!(matches!(
+            check(&s, req(1, "#lab", "#lab")),
+            Err(CannotRename(_))
+        ));
         assert_eq!(check(&s, req(1, "#lab", "#TAKEN")), Err(InUse));
         assert_eq!(check(&s, req(1, "#lab", "#LAB")), Ok(()), "case-only");
         assert_eq!(check(&s, req(1, "#lab", "#new")), Ok(()));
@@ -1772,7 +1899,10 @@ mod tests {
             Some(JoinRedirect::Renamed("#new".into()))
         );
         s.channel_mut("#new").unwrap().mode_i = true;
-        assert_eq!(join_redirect(&s, "#lab", Some("bob")), Some(JoinRedirect::Hidden));
+        assert_eq!(
+            join_redirect(&s, "#lab", Some("bob")),
+            Some(JoinRedirect::Hidden)
+        );
         assert_eq!(
             join_redirect(&s, "#lab", Some("alice")),
             Some(JoinRedirect::Renamed("#new".into())),

@@ -137,7 +137,7 @@ A history sidecar needs to know which **accounts** were in a channel, and when, 
 - `QUIT`, disconnect (EOF, timeout, flood, error), and `KILL`. These end a **connection**, not an account's membership. Membership is durable across disconnects: an account stays a member of a channel, as far as the log is concerned, until a `PART` or `KICK` record for that account and channel. A later `JOIN` by the same account is a repeat and changes nothing.
 - `NICK` changes, channel mode changes (except `+A` / `-A`, [4.2](#42-archive-records), and `+o` / `-o`, [4.3](#43-operator-records)), `INVITE`, and channel removal when the last member leaves.
 - Org mode channel renames. They write one `RENAME` record ([4.4](#44-rename-records)), never `PART` / `JOIN`, even for clients shown the fallback lines.
-- Org mode's replacement of an older connection by a newer one of the same account. It ends a connection, like `QUIT`.
+- Org mode, an account signed in on several connections: a new connection put in the account's channels at registration, a `JOIN` by one connection while another of the account is already in the channel, and the other connections following a `JOIN` or `PART`. Only the connection that sent `JOIN` / `PART` writes a record, and only when the account's membership changes.
 
 Membership records change no wire output. Clients see the same `JOIN`, `PART`, and `KICK` lines with or without the log.
 

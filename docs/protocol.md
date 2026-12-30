@@ -242,7 +242,21 @@ With `echo-message` enabled, every `PRIVMSG`, `NOTICE`, and `TAGMSG` you send th
 
 - **SASL is required.** Registration does not finish without a successful `AUTHENTICATE PLAIN`. A client that completes `NICK` / `USER` / `CAP END` without logging in receives `ERROR :Closing Link: <nick> (SASL authentication required: …)` and is disconnected. Send `CAP LS 302`, `CAP REQ :sasl …`, `AUTHENTICATE`, then `CAP END`.
 - **The nick is the account name**, compared ASCII case-insensitively (`Alice` is fine for account `alice`). Before login, `NICK` is only remembered; it is checked at registration. A mismatch is `432 <nick> <nick> :Nickname must match your account name (<account>)` and the client must send `NICK` again. After login, `NICK` to anything else is the same `432`; a case-only change is allowed.
-- **One connection per account.** When an account logs in while an older connection of the same account still holds the nick (a browser reload, a dead socket not yet timed out), the older connection is disconnected: channel members see one `QUIT :Session replaced by a new connection`, and the old connection receives `ERROR` with that reason. The new connection then registers normally.
+- **Several connections per account.** An account may be signed in on more than one connection at once (a laptop and a phone, a scheduled-send delivery, a browser reload whose old socket has not timed out yet). Signing in again never disconnects an earlier connection. See [below](#several-connections-per-account).
+- **Another account cannot take the nick.** A nick held by a connection of a different account is `433`.
+
+### Several connections per account
+
+The connections of one account share the account nick. Toward everyone else they look like one user:
+
+- **Registration.** A new connection whose account is already signed in is put in every channel the account's other connections are in, as an operator where they are. It receives `JOIN`, `332` / `331`, `353`, and `366` for each one right after the welcome burst. Peers see nothing, nothing is stored, and no event-log record is written. No history is replayed on these joins; use `CHATHISTORY`.
+- **`JOIN` / `PART`.** When one connection joins a channel, the account's other connections join it too and each receives `JOIN`, topic, and `NAMES`. Peers see one `JOIN`. If a connection of the account was already in the channel, peers see nothing and no `JOIN` record is written. A `JOIN` of a channel this connection is already in still answers that connection with `JOIN`, topic, and `NAMES`, so a client that joins after sign-in is not left waiting. History is not replayed again. When one connection parts, the others leave with it and receive the same `PART`; peers see one `PART`.
+- **`KICK`, `MODE +o` / `-o`, `INVITE`, `KILL`** that name the nick act on every connection of the account.
+- **Messages.** A channel or direct `PRIVMSG`, `NOTICE`, or `TAGMSG` reaches every connection of the receiving account. What one connection sends also reaches the account's other connections, so a message typed on the laptop appears on the phone. The sending connection gets a copy only with `echo-message`, as before.
+- **`NAMES`, `WHO #channel`, `LIST`** count the account once. `NAMES` shows `@` if any of its connections is an operator.
+- **Leaving.** While another connection of the account is still in a channel, that channel's members see nothing when one connection quits or drops. `QUIT` is sent when the last connection of the account leaves. (If the account is still online but none of its connections is in a channel, that channel sees `PART` with the quit reason instead.)
+- **Dead connections** are not kept on purpose. One closes when its socket closes, or after `[security] idle_timeout_secs` without input ([configuration.md](configuration.md#security); off by default). The server sends no `PING` of its own. Until it closes, a dead connection counts as one of the account's connections and its outbox fills and drops lines.
+- `AWAY`, `WHOIS`, and `USERHOST` describe the account's oldest connection.
 
 ### Session tickets
 
@@ -279,7 +293,7 @@ Channels are not destroyed when the last member leaves, and they survive a resta
 | `JOIN` an existing channel | Account becomes a member; its invite, if any, is used up. It gets `+o` only if it is an operator account. Being first into an empty channel does **not** make it op. |
 | `PART`, or `KICK` of the account's connection | Account is no longer a member. Operator status is kept. |
 | `KICK` of an offline account | Account is no longer a member **and** no longer an operator account ([below](#offline-kick)). |
-| `QUIT`, disconnect, replacement | Nothing. The account stays a member. |
+| `QUIT`, disconnect | Nothing. The account stays a member. |
 | `MODE #c +o nick` / `-o nick` | That nick's account is added to / removed from the operator accounts. |
 | `INVITE nick #c` | That account is recorded as invited. The nick may name a configured account that is offline; the inviter gets `341` and nobody receives an `INVITE` line. |
 | `TOPIC`, `MODE +n/+t/+i/+b/+A` | Stored. |
